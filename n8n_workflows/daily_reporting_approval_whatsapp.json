@@ -1,0 +1,322 @@
+{
+  "name": "Daily Reporting Approval to WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python run_daily_reports.py"
+      },
+      "id": "run-reports",
+      "name": "Run Reports",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.stdout || $json.data || $json.output || '';\nconst parsed = JSON.parse(raw);\nreturn parsed.results\n  .filter(r => r.success && r.output_file)\n  .map(r => ({\n    json: {\n      report_id: r.id,\n      excel_file: r.output_file,\n      start_date: parsed.start_date,\n      end_date: parsed.end_date,\n    }\n  }));"
+      },
+      "id": "parse-report-json",
+      "name": "Parse Report JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "split-in-batches",
+      "name": "Split In Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1000,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python export_excel_sheet_images.py --excel-file \"{{$json.excel_file}}\" --sheet \"Patient Engagement\""
+      },
+      "id": "export-images",
+      "name": "Export Images",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1250,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = JSON.parse($json.stdout || '{}');\nreturn [{ json: { ...$input.item.json, exports: payload.exports || [] } }];"
+      },
+      "id": "build-approval-payload",
+      "name": "Build Approval Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1490,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "post",
+        "channel": "REPORT_APPROVAL_CHANNEL",
+        "text": "=Approval required for {{$json.report_id}} report dated {{$json.end_date}}"
+      },
+      "id": "slack-approval",
+      "name": "Slack Approval",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1750,
+        300
+      ],
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "replace-me",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "minutes"
+      },
+      "id": "wait-approval",
+      "name": "Wait For Approval",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1990,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.approved}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-approved",
+      "name": "If Approved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2230,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const groups = [\n  { group_name: 'Sales Leadership', target: 'GROUP_ID_1' },\n  { group_name: 'Center Ops', target: 'GROUP_ID_2' },\n  { group_name: 'Admissions', target: 'GROUP_ID_3' }\n];\nreturn groups.map(group => ({ json: { ...$input.item.json, ...group } }));"
+      },
+      "id": "build-group-list",
+      "name": "Build Group List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2470,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://your-whatsapp-provider.example/send-media",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"target\": $json.target,\n  \"caption\": `Daily report ${$json.report_id} for ${$json.end_date}`,\n  \"images\": $json.exports\n}"
+      },
+      "id": "send-whatsapp",
+      "name": "Send WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2720,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "post",
+        "channel": "REPORT_APPROVAL_CHANNEL",
+        "text": "=Rejected or timed out for {{$json.report_id}} dated {{$json.end_date}}"
+      },
+      "id": "slack-rejected",
+      "name": "Slack Rejected",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        2470,
+        420
+      ],
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "replace-me",
+          "name": "Slack account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Run Reports",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Reports": {
+      "main": [
+        [
+          {
+            "node": "Parse Report JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Report JSON": {
+      "main": [
+        [
+          {
+            "node": "Split In Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split In Batches": {
+      "main": [
+        [
+          {
+            "node": "Export Images",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Export Images": {
+      "main": [
+        [
+          {
+            "node": "Build Approval Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Approval Payload": {
+      "main": [
+        [
+          {
+            "node": "Slack Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Approval": {
+      "main": [
+        [
+          {
+            "node": "Wait For Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait For Approval": {
+      "main": [
+        [
+          {
+            "node": "If Approved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Approved": {
+      "main": [
+        [
+          {
+            "node": "Build Group List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Group List": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {},
+  "versionId": "1"
+}
