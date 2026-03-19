@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from datetime import timedelta
 
 import pandas as pd
 import psycopg2
@@ -18,6 +19,7 @@ COLORS = {
     "green": "70AD47",
     "light_green": "C6E0B4",
     "red": "C00000",
+    "orange": "FFC000",
     "white": "FFFFFF",
     "black": "000000",
 }
@@ -35,7 +37,7 @@ ARF_ACTION_KEYS = {"radiology_test", "lab_test"}
 def get_db_connection():
     return psycopg2.connect(
         host=os.getenv("DB_HOST"),
-        database=os.getenv("DB_NAME"),
+        database="yashoda-pilot",
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
         port=os.getenv("DB_PORT", 5432),
@@ -166,6 +168,63 @@ def fetch_filtered_engagement_data(start_date, end_date, level):
             params=(level, list(L2_USER_IDS), level, list(L2_USER_IDS), start_date, end_date),
         )
         return df
+    finally:
+        conn.close()
+
+
+def fetch_pending_counts(cutoff_date, level):
+    """Fetch pending counts for radiology/lab as of cutoff_date."""
+    conn = get_db_connection()
+    try:
+        ids = list(L2_USER_IDS)
+        if level == "L2":
+            agent_clause = "va.agent_id = ANY(%s::text[])"
+            agent_params = [ids]
+        else:
+            agent_clause = "va.agent_id <> ALL(%s::text[])"
+            agent_params = [ids]
+
+        base_query = f"""
+        SELECT COUNT(DISTINCT va.patient_id) AS pending_count
+        FROM public.visits_actions va
+        WHERE {agent_clause}
+          AND va.action_type = %s
+          AND (
+                (
+                    va.workflow_status = 'new'
+                    AND va.workflow_secondary_status = 'new'
+                    AND va.created_at::date < %s::date
+                )
+                OR
+                (
+                    va.workflow_status IN (
+                        'follow_up',
+                        'booking',
+                        'insurance_loan_pending',
+                        'waiting_for_doctor_reports',
+                        'second_opinion',
+                        'cost_help'
+                    )
+                    AND va.follow_up_date::date <= %s::date
+                )
+                OR
+                (
+                    va.workflow_status = 'new'
+                    AND va.workflow_secondary_status IN ('couldnt_reach_patient', 'couldnt_reach')
+                    AND va.follow_up_date::date <= %s::date
+                )
+              )
+        """
+
+        result = {"Radiology": 0, "Lab Test": 0}
+        for action_key, action_label in [("radiology_test", "Radiology"), ("lab_test", "Lab Test")]:
+            params = agent_params + [action_key, cutoff_date, cutoff_date, cutoff_date]
+            cur = conn.cursor()
+            cur.execute(base_query, params)
+            row = cur.fetchone()
+            result[action_label] = int(row[0] or 0)
+            cur.close()
+        return result
     finally:
         conn.close()
 
@@ -455,6 +514,140 @@ def create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, 
         ws.column_dimensions[col].width = width
 
 
+def _write_patient_engagement_block(
+    ws,
+    start_row,
+    metrics,
+    action_metrics,
+    connected_pct,
+    not_connected_pct,
+    end_date,
+    level,
+    pending_counts,
+):
+    last_col = 2 + len(ARF_ACTIONS)
+    ws.merge_cells(start_row=start_row, start_column=1, end_row=start_row, end_column=last_col)
+    ws.cell(row=start_row, column=1, value=f"Patient Engagement Performance ({end_date.strftime('%d %b')}) - {level}")
+    apply_cell_style(ws.cell(row=start_row, column=1), bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
+
+    rows = [
+        ("Unique Patient Outreach", metrics["Unique Patient Outreach"], None),
+        ("Total Patient Educated (Connected)", f"{metrics['Total Patient Educated (Connected)']} ({connected_pct}%)", COLORS["light_blue_2"]),
+        ("Not Connected", f"{metrics['Not Connected']} ({not_connected_pct}%)", COLORS["peach"]),
+    ]
+
+    row = start_row + 1
+    for label, value, color in rows:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=last_col)
+        ws.cell(row=row, column=1, value=label)
+        ws.cell(row=row, column=3, value=value)
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=color, bold=True, align_h="center")
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=color)
+        for col in range(3, last_col + 1):
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=color, bold=(col == 3), align_h="center")
+        row += 1
+
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+    ws.cell(row=row, column=1, value="Action Type")
+    apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
+    apply_cell_style(ws.cell(row=row, column=2), bg_color=COLORS["dark_blue"])
+    for col, action_name in enumerate(ARF_ACTIONS, start=3):
+        ws.cell(row=row, column=col, value=action_name)
+        apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
+    row += 1
+
+    metric_rows = [
+        ("Unique Patients Outreached", "Unique Patients Outreached", None, False),
+        ("Unique Patients Educated (Connected)", "Unique Patients Educated (Connected)", COLORS["light_blue_2"], True),
+        ("Not Connected", "Not Connected", COLORS["peach"], True),
+    ]
+    for label, key, color, with_pct in metric_rows:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+        ws.cell(row=row, column=1, value=label)
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=color, align_h="center")
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=color)
+        for col, action_name in enumerate(ARF_ACTIONS, start=3):
+            val = action_metrics[action_name][key]
+            if with_pct:
+                pct_key = "Connected %" if key == "Unique Patients Educated (Connected)" else "Not Connected %"
+                display = f"{val} ({action_metrics[action_name][pct_key]}%)"
+            else:
+                display = val
+            ws.cell(row=row, column=col, value=display)
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=color, align_h="center")
+        row += 1
+
+    start_connected_row = row
+    connected_rows = [
+        ("Completed", "Completed", COLORS["light_green"], COLORS["black"], False),
+        ("Bookings", "Bookings", COLORS["light_green"], COLORS["black"], False),
+        ("Care Impact Rate", "Care Impact Rate", COLORS["green"], COLORS["white"], True),
+        ("Follow Up", "Follow Up", COLORS["light_blue_2"], COLORS["black"], False),
+        ("Not Interested", "Not Interested", COLORS["red"], COLORS["white"], False),
+        ("Pending", "Pending", COLORS["orange"], COLORS["black"], False),
+    ]
+    for label, key, color, font_color, is_pct in connected_rows:
+        ws.cell(row=row, column=2, value=label)
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=color, font_color=font_color, bold=True, align_h="center")
+        for col, action_name in enumerate(ARF_ACTIONS, start=3):
+            if key == "Pending":
+                val = int(pending_counts.get(action_name, 0))
+            else:
+                val = action_metrics[action_name][key]
+            ws.cell(row=row, column=col, value=f"{val}%" if is_pct else val)
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=color, font_color=font_color, bold=is_pct, align_h="center")
+        row += 1
+
+    ws.merge_cells(start_row=start_connected_row, start_column=1, end_row=row - 1, end_column=1)
+    ws.cell(row=start_connected_row, column=1, value="Connected\nOpportunities")
+    apply_cell_style(ws.cell(row=start_connected_row, column=1), bold=True, align_h="center", align_v="center")
+
+    return row + 1
+
+
+def create_patient_engagement_combined_sheet(
+    wb,
+    metrics_l2,
+    action_metrics_l2,
+    connected_pct_l2,
+    not_connected_pct_l2,
+    pending_l2,
+    metrics_l1,
+    action_metrics_l1,
+    connected_pct_l1,
+    not_connected_pct_l1,
+    pending_l1,
+    end_date,
+):
+    ws = wb.create_sheet("Patient Engagement L2_L1")
+    next_row = _write_patient_engagement_block(
+        ws,
+        1,
+        metrics_l2,
+        action_metrics_l2,
+        connected_pct_l2,
+        not_connected_pct_l2,
+        end_date,
+        "L2",
+        pending_l2,
+    )
+    _write_patient_engagement_block(
+        ws,
+        next_row + 1,
+        metrics_l1,
+        action_metrics_l1,
+        connected_pct_l1,
+        not_connected_pct_l1,
+        end_date,
+        "L1",
+        pending_l1,
+    )
+
+    for col, width in {"A": 22, "B": 28, "C": 16, "D": 16}.items():
+        ws.column_dimensions[col].width = width
+
+
 def build_counsellor_arf_rows(metrics_by_agent):
     rows = []
     for agent in sorted(metrics_by_agent.keys()):
@@ -589,15 +782,27 @@ def main():
 
     metrics_l2, action_metrics_l2, connected_pct_l2, not_connected_pct_l2 = calculate_overall_metrics(engagement_df_l2)
     metrics_l1, action_metrics_l1, connected_pct_l1, not_connected_pct_l1 = calculate_overall_metrics(engagement_df_l1)
-    counsellor_metrics_l2 = build_counsellor_metrics(engagement_df_l2)
-    counsellor_metrics_l1 = build_counsellor_metrics(engagement_df_l1)
+
+    cutoff_date = end_date - timedelta(days=1)
+    pending_l2 = fetch_pending_counts(cutoff_date, "L2")
+    pending_l1 = fetch_pending_counts(cutoff_date, "L1")
 
     wb = Workbook()
     wb.remove(wb.active)
-    create_patient_engagement_sheet(wb, metrics_l2, action_metrics_l2, connected_pct_l2, not_connected_pct_l2, end_date, "L2")
-    create_patient_engagement_sheet(wb, metrics_l1, action_metrics_l1, connected_pct_l1, not_connected_pct_l1, end_date, "L1")
-    create_counsellor_wise_sheet(wb, counsellor_metrics_l2, start_date, end_date, "L2")
-    create_counsellor_wise_sheet(wb, counsellor_metrics_l1, start_date, end_date, "L1")
+    create_patient_engagement_combined_sheet(
+        wb,
+        metrics_l2,
+        action_metrics_l2,
+        connected_pct_l2,
+        not_connected_pct_l2,
+        pending_l2,
+        metrics_l1,
+        action_metrics_l1,
+        connected_pct_l1,
+        not_connected_pct_l1,
+        pending_l1,
+        end_date,
+    )
 
     reports_dir = "reports"
     if not os.path.exists(reports_dir):
@@ -606,7 +811,7 @@ def main():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = os.path.join(
         reports_dir,
-        f"Yashoda_Patient_Engagement_L1_L2_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}_{timestamp}.xlsx",
+        f"Yashoda_Patient_Engagement_Combined_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}_{timestamp}.xlsx",
     )
     wb.save(filename)
 
