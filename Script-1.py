@@ -46,7 +46,7 @@ ACTION_NAME_MAPPING = {
     'obstetrics': 'Obstetrics'
 }
 
-def get_db_connection():
+def get_db_connection(db_name_override=None):
     """Create and return database connection"""
     try:
         host = os.getenv('DB_HOST', 'localhost')
@@ -69,7 +69,7 @@ def get_db_connection():
 
         conn_kwargs = {
             'host': host,
-            'database': os.getenv('DB_NAME'),
+            'database': db_name_override or os.getenv('DB_NAME'),
             'user': os.getenv('DB_USER'),
             'password': os.getenv('DB_PASSWORD'),
             'port': port,
@@ -103,13 +103,9 @@ def get_date_input():
                 print("Start date cannot be after end date. Try again.\n")
                 continue
                 
-            center_name = input("Enter Center Name (optional, press Enter for all): ").strip()
-            center_name = center_name if center_name else None
+            center_name = None
             print(f"\nFetching data from: {start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')}")
-            if center_name:
-                print(f"Center filter: {center_name}")
-            else:
-                print("Center filter: ALL")
+            print("Center filter: ALL")
             return start_date, end_date, center_name
         except ValueError:
             print("Invalid date format. Please use DD-MM-YYYY format.\n")
@@ -133,11 +129,11 @@ def apply_cell_style(cell, bg_color=None, font_color='000000', bold=False, align
 # DATA FETCHING FUNCTIONS
 # ============================================================================
 
-def fetch_daily_prescription_count(start_date, end_date, center_name=None):
+def fetch_daily_prescription_count(start_date, end_date, center_name=None, db_name=None):
     """Fetch daily prescription counts for the date range"""
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection(db_name)
         
         query = """
             SELECT 
@@ -202,11 +198,11 @@ def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=No
         if conn:
             conn.close()
 
-def fetch_total_prescription_count(start_date, end_date, center_name=None):
+def fetch_total_prescription_count(start_date, end_date, center_name=None, db_name=None):
     """Fetch total prescription count for the date range (Inclusive)"""
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection(db_name)
         query = """
             SELECT COUNT(p.id)
             FROM public.prescriptions p
@@ -292,11 +288,11 @@ def fetch_agent_wise_uploads(start_date, end_date, center_name=None):
         if conn:
             conn.close()
 
-def fetch_opportunities_count(start_date, end_date, center_name=None):
+def fetch_opportunities_count(start_date, end_date, center_name=None, db_name=None):
     """Fetch opportunities breakdown by action type"""
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection(db_name)
         
         # Convert dates to datetime strings for IST-window query (end exclusive)
         start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
@@ -844,11 +840,11 @@ def _resolve_engagement_bucket(call_reason, workflow_status, workflow_secondary_
     # Connected calls with non-final reasons are operationally follow-up.
     return "follow_up"
 
-def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_emails=None):
+def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_emails=None, db_name=None):
     """Fetch patient engagement metrics"""
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection(db_name)
         normalized_user_emails = [str(email).strip().lower() for email in (user_emails or []) if str(email).strip()]
         
         # Fetch call history data
@@ -1242,9 +1238,6 @@ def create_prescription_trend_sheet(wb, df, start_date, end_date):
     # ---------------------------------------------------------
     from openpyxl.chart import BarChart, Reference
     from openpyxl.chart.label import DataLabelList
-    from openpyxl.chart.trendline import Trendline
-    from openpyxl.chart.shapes import GraphicalProperties
-    from openpyxl.drawing.line import LineProperties
     from openpyxl.chart.title import Title
     from openpyxl.chart.text import RichText, Text
     from openpyxl.drawing.text import Paragraph, ParagraphProperties, CharacterProperties, RegularTextRun
@@ -2484,6 +2477,324 @@ def create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date):
 
     ws.add_chart(chart, "E3")
 
+def create_parmanand_sheet(
+    wb,
+    sheet_name,
+    prescription_df,
+    opportunities_df,
+    metrics,
+    action_metrics,
+    connected_pct,
+    not_connected_pct,
+    end_date,
+    action_names,
+    total_prescriptions
+):
+    """Create a single consolidated sheet with graph + opportunities + engagement."""
+    ws = wb.create_sheet(sheet_name)
+
+    # ------------------------------------------------------------------
+    # Section 1: Prescription Upload Trend (graph only)
+    # ------------------------------------------------------------------
+    ws.merge_cells('A1:H1')
+    ws['A1'] = "Daily Prescription Upload Trend"
+    apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    # Keep source data in nearby helper columns (visible) beside chart.
+    helper_date_col = 10  # J
+    helper_value_col = 11 # K
+    ws.cell(row=2, column=helper_date_col, value='Date')
+    ws.cell(row=2, column=helper_value_col, value='Prescriptions')
+    apply_cell_style(ws.cell(row=2, column=helper_date_col), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    apply_cell_style(ws.cell(row=2, column=helper_value_col), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    hidden_row = 3
+    # Add a spacer category to create visual breathing room from Y-axis/title.
+    ws.cell(row=hidden_row, column=helper_date_col, value='')
+    ws.cell(row=hidden_row, column=helper_value_col, value=0)
+    apply_cell_style(ws.cell(row=hidden_row, column=helper_date_col), align_h='center')
+    apply_cell_style(ws.cell(row=hidden_row, column=helper_value_col), align_h='center')
+    hidden_row += 1
+    if prescription_df.empty:
+        ws.cell(row=hidden_row, column=helper_date_col, value='No Data')
+        ws.cell(row=hidden_row, column=helper_value_col, value=0)
+        hidden_row += 1
+    else:
+        plot_df = prescription_df.copy()
+        plot_df['prescription_date'] = pd.to_datetime(plot_df['prescription_date'])
+        plot_df = plot_df.sort_values('prescription_date')
+        for _, r in plot_df.iterrows():
+            ws.cell(row=hidden_row, column=helper_date_col, value=r['prescription_date'].strftime('%d-%b'))
+            ws.cell(row=hidden_row, column=helper_value_col, value=int(r['unique_count']))
+            apply_cell_style(ws.cell(row=hidden_row, column=helper_date_col), align_h='center')
+            apply_cell_style(ws.cell(row=hidden_row, column=helper_value_col), align_h='center')
+            hidden_row += 1
+
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.chart.trendline import Trendline
+    from openpyxl.chart.shapes import GraphicalProperties
+    from openpyxl.drawing.line import LineProperties
+
+    chart = BarChart()
+    chart.type = "col"
+    chart.style = 10
+    chart.title = "Prescription Upload Trend"
+    chart.y_axis.title = " Prescriptions "
+    chart.x_axis.title = None
+    chart.x_axis.tickLblPos = "low"
+    chart.x_axis.majorTickMark = "out"
+    chart.x_axis.minorTickMark = "none"
+    chart.x_axis.tickLblSkip = 1
+    chart.x_axis.tickMarkSkip = 1
+    chart.x_axis.crosses = "min"
+    chart.x_axis.delete = False
+    chart.y_axis.crosses = "autoZero"
+    chart.height = 10
+    chart.width = 20
+    chart.legend = None
+    chart.plot_visible_only = True
+    chart.gapWidth = 220
+    chart.overlap = 0
+    chart.y_axis.majorGridlines = None
+
+    data = Reference(ws, min_col=helper_value_col, min_row=2, max_row=hidden_row - 1, max_col=helper_value_col)
+    cats = Reference(ws, min_col=helper_date_col, min_row=3, max_row=hidden_row - 1)
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(cats)
+    if chart.series:
+        s = chart.series[0]
+        s.graphicalProperties.solidFill = "0B5394"
+        s.graphicalProperties.line.solidFill = "000000"
+        s.graphicalProperties.line.w = 12700
+        s.dLbls = DataLabelList()
+        s.dLbls.showVal = True
+        s.dLbls.showCatName = False
+        s.dLbls.showSerName = False
+        s.dLbls.showPercent = False
+        s.dLbls.showLegendKey = False
+        s.dLbls.position = 'outEnd'
+    ws.add_chart(chart, "A2")
+    ws.column_dimensions[get_column_letter(helper_date_col)].width = 12
+    ws.column_dimensions[get_column_letter(helper_value_col)].width = 14
+
+    # ------------------------------------------------------------------
+    # Section 2: Opportunities Captured
+    # ------------------------------------------------------------------
+    row = 22
+    opportunities_start_row = row
+    ws.merge_cells(f'B{row}:D{row}')
+    ws[f'B{row}'] = f"Opportunities Captured - {end_date.strftime('%dth %b')}"
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    row += 1
+
+    ws[f'B{row}'] = 'Actionables'
+    ws[f'C{row}'] = 'Count'
+    ws[f'D{row}'] = 'Distribution'
+    for col in ['B', 'C', 'D']:
+        apply_cell_style(ws[f'{col}{row}'], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    row += 1
+
+    task_type_mapping = {
+        'ip_admission': 'IP Admission',
+        'obstetrics': 'Obstetrics',
+        'radiology_test': 'Radiology',
+        'lab_test': 'Lab tests',
+        'follow_up': 'OPD Follow up',
+        'referral': 'Referral',
+        'medication': 'Medication'
+    }
+    for _, data_row in opportunities_df.iterrows():
+        task_type = data_row['task_type']
+        count = int(data_row['count'])
+        distribution = (count / total_prescriptions * 100) if total_prescriptions > 0 else 0
+        ws[f'B{row}'] = task_type_mapping.get(task_type, task_type)
+        ws[f'C{row}'] = count
+        ws[f'D{row}'] = f"{int(distribution + 0.5)}%"
+        for col in ['B', 'C', 'D']:
+            apply_cell_style(ws[f'{col}{row}'], align_h='center')
+        row += 1
+
+    ws[f'B{row}'] = 'Total Patients'
+    ws[f'C{row}'] = int(total_prescriptions)
+    ws[f'D{row}'] = '100%'
+    for col in ['B', 'C', 'D']:
+        apply_cell_style(ws[f'{col}{row}'], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    opportunities_end_row = row
+    row += 2
+
+    # Outer black border for Opportunities table
+    thick_side = Side(style='medium', color='000000')
+    for r in range(opportunities_start_row, opportunities_end_row + 1):
+        for c in range(2, 5):
+            cell = ws.cell(row=r, column=c)
+            b = cell.border
+            cell.border = Border(
+                left=thick_side if c == 2 else b.left,
+                right=thick_side if c == 4 else b.right,
+                top=thick_side if r == opportunities_start_row else b.top,
+                bottom=thick_side if r == opportunities_end_row else b.bottom
+            )
+
+    # ------------------------------------------------------------------
+    # Section 3: Patient Engagement Performance
+    # ------------------------------------------------------------------
+    total_columns = 2 + max(len(action_names), 1)
+    last_col_letter = get_column_letter(total_columns)
+
+    patient_start_row = row
+    ws.merge_cells(f'A{row}:{last_col_letter}{row}')
+    ws[f'A{row}'] = f"Patient Engagement Performance - {end_date.strftime('%dth %b')}"
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws.merge_cells(f'C{row}:{last_col_letter}{row}')
+    ws[f'A{row}'] = 'Unique Patient Outreach'
+    ws[f'C{row}'] = metrics['Unique Patient Outreach']
+    apply_cell_style(ws[f'A{row}'], align_h='center', bold=True)
+    apply_cell_style(ws[f'C{row}'], align_h='center', bold=True)
+    apply_cell_style(ws[f'B{row}'])
+    for col_idx in range(4, total_columns + 1):
+        apply_cell_style(ws[f'{get_column_letter(col_idx)}{row}'])
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws.merge_cells(f'C{row}:{last_col_letter}{row}')
+    ws[f'A{row}'] = 'Total Patient Educated (Connected)'
+    ws[f'C{row}'] = f"{metrics['Total Patient Educated (Connected)']} ({connected_pct}%)"
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['light_blue'], align_h='center', bold=True)
+    apply_cell_style(ws[f'C{row}'], bg_color=COLORS['light_blue'], align_h='center', bold=True)
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['light_blue'])
+    for col_idx in range(4, total_columns + 1):
+        apply_cell_style(ws[f'{get_column_letter(col_idx)}{row}'], bg_color=COLORS['light_blue'])
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws.merge_cells(f'C{row}:{last_col_letter}{row}')
+    ws[f'A{row}'] = 'Not Connected'
+    ws[f'C{row}'] = f"{metrics['Not Connected']} ({not_connected_pct}%)"
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['peach'], align_h='center', bold=True)
+    apply_cell_style(ws[f'C{row}'], bg_color=COLORS['peach'], align_h='center', bold=True)
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['peach'])
+    for col_idx in range(4, total_columns + 1):
+        apply_cell_style(ws[f'{get_column_letter(col_idx)}{row}'], bg_color=COLORS['peach'])
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws[f'A{row}'] = 'Action Type'
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['dark_blue'])
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = action_name
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws[f'A{row}'] = 'Unique Patients Outreached\nby Actionable'
+    apply_cell_style(ws[f'A{row}'], align_h='center')
+    apply_cell_style(ws[f'B{row}'], align_h='center')
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = action_metrics.get(action_name, {}).get('Unique Patients Outreached', 0)
+        apply_cell_style(ws[f'{col_letter}{row}'], align_h='center')
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws[f'A{row}'] = 'Unique Patients Educated (Connected)\nby Actionable'
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['light_blue'], align_h='center')
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['light_blue'])
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        val = action_metrics.get(action_name, {}).get('Unique Patients Educated (Connected)', 0)
+        pct = action_metrics.get(action_name, {}).get('Connected %', 0)
+        ws[f'{col_letter}{row}'] = f"{val} ({pct}%)"
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['light_blue'], align_h='center')
+    row += 1
+
+    ws.merge_cells(f'A{row}:B{row}')
+    ws[f'A{row}'] = 'Not Connected'
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['peach'], align_h='center')
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['peach'])
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        val = action_metrics.get(action_name, {}).get('Not Connected', 0)
+        pct = action_metrics.get(action_name, {}).get('Not Connected %', 0)
+        ws[f'{col_letter}{row}'] = f"{val} ({pct}%)"
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['peach'], align_h='center')
+    row += 1
+
+    start_row = row
+    ws[f'B{row}'] = 'Completed'
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['light_green'], align_h='center', bold=True)
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = action_metrics.get(action_name, {}).get('Completed', 0)
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['light_green'], align_h='center')
+    row += 1
+
+    ws[f'B{row}'] = 'Bookings'
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['light_green'], align_h='center', bold=True)
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = action_metrics.get(action_name, {}).get('Bookings', 0)
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['light_green'], align_h='center')
+    row += 1
+
+    ws[f'B{row}'] = 'Care Impact\nRate'
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['green'], font_color=COLORS['white'], bold=True, align_h='center')
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = f"{action_metrics.get(action_name, {}).get('Care Impact Rate', 0)}%"
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['green'], font_color=COLORS['white'], bold=True, align_h='center')
+    row += 1
+
+    ws[f'B{row}'] = 'Follow Up'
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['light_blue'], align_h='center')
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = action_metrics.get(action_name, {}).get('Follow Up', 0)
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['light_blue'], align_h='center')
+    row += 1
+
+    ws[f'B{row}'] = 'Not Interested'
+    apply_cell_style(ws[f'B{row}'], bg_color=COLORS['red'], font_color=COLORS['white'], align_h='center', bold=True)
+    for idx, action_name in enumerate(action_names):
+        col_letter = get_column_letter(3 + idx)
+        ws[f'{col_letter}{row}'] = action_metrics.get(action_name, {}).get('Not Interested', 0)
+        apply_cell_style(ws[f'{col_letter}{row}'], bg_color=COLORS['red'], font_color=COLORS['white'], align_h='center')
+
+    ws.merge_cells(f'A{start_row}:A{row}')
+    ws[f'A{start_row}'] = 'Connected\nOpportunities'
+    apply_cell_style(ws[f'A{start_row}'], align_h='center', align_v='center', bold=True)
+    patient_end_row = row
+
+    # Outer black border for Patient Engagement table
+    last_col_idx = total_columns
+    for r in range(patient_start_row, patient_end_row + 1):
+        for c in range(1, last_col_idx + 1):
+            cell = ws.cell(row=r, column=c)
+            b = cell.border
+            cell.border = Border(
+                left=thick_side if c == 1 else b.left,
+                right=thick_side if c == last_col_idx else b.right,
+                top=thick_side if r == patient_start_row else b.top,
+                bottom=thick_side if r == patient_end_row else b.bottom
+            )
+
+    # Standard widths for the consolidated layout.
+    ws.column_dimensions['A'].width = 28
+    ws.column_dimensions['B'].width = 25
+    for idx in range(3, 9):
+        ws.column_dimensions[get_column_letter(idx)].width = 16
+
+    # Enforce center alignment across all visible report cells.
+    final_row = row
+    visible_last_col = max(8, total_columns)
+    for r in range(1, final_row + 1):
+        for c in range(1, visible_last_col + 1):
+            cell = ws.cell(row=r, column=c)
+            cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
 # ============================================================================
 # MAIN FUNCTION
 # ============================================================================
@@ -2501,31 +2812,6 @@ def main():
     print("\nFetching data from database...\n")
     
     try:
-        # 1. Fetch Daily Prescription Count (MTD: 1st of Month to End Date)
-        print("1. Fetching prescription trend data (MTD)...")
-        mtd_start_date = start_date.replace(day=1)
-        prescription_df = fetch_daily_prescription_count(mtd_start_date, end_date, center_name)
-        print(f"   Found {len(prescription_df)} days of prescription data (from {mtd_start_date.strftime('%d-%b')})")
-        
-        # 2. Fetch Opportunities Count
-        print("\n2. Fetching opportunities data...")
-        opportunities_df = fetch_opportunities_count(start_date, end_date, center_name)
-        total_prescriptions = fetch_total_prescription_count(start_date, end_date, center_name)
-        print(f"   Found {len(opportunities_df)} opportunity types")
-        print(f"   Total Prescriptions for Period: {total_prescriptions}")
-        
-        # 3. Fetch Patient Engagement Data
-        print("\n3. Fetching patient engagement data...")
-        engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date, center_name)
-        print(f"   Found {len(engagement_df)} engagement records")
-        
-        # Calculate patient engagement metrics
-        print("\nCalculating patient engagement metrics...")
-        metrics, action_metrics, connected_pct, not_connected_pct, action_names = calculate_patient_engagement_metrics(
-            engagement_df, pending_df, start_date, end_date
-        )
-        print("   Metrics calculated")
-        
         # Create Excel Workbook
         print("\nCreating Excel report...\n")
         wb = Workbook()
@@ -2534,10 +2820,43 @@ def main():
         if 'Sheet' in wb.sheetnames:
             wb.remove(wb['Sheet'])
         
-        # Create sheets
-        create_prescription_trend_sheet(wb, prescription_df, mtd_start_date, end_date)
-        create_opportunities_sheet(wb, opportunities_df, end_date, total_prescriptions)
-        create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date, action_names)
+        # Create 3 consolidated sheets with hardcoded DB_NAME values.
+        db_sheets = ["parmanand", "batra-pilot", "kalinga-pilot"]
+        mtd_start_date = start_date.replace(day=1)
+
+        for db_name in db_sheets:
+            print(f"\nProcessing DB: {db_name}")
+            print("  1. Fetching prescription trend data (MTD)...")
+            prescription_df = fetch_daily_prescription_count(mtd_start_date, end_date, center_name, db_name=db_name)
+            print(f"     Found {len(prescription_df)} days of prescription data")
+
+            print("  2. Fetching opportunities data...")
+            opportunities_df = fetch_opportunities_count(start_date, end_date, center_name, db_name=db_name)
+            total_prescriptions = fetch_total_prescription_count(start_date, end_date, center_name, db_name=db_name)
+            print(f"     Found {len(opportunities_df)} opportunity types")
+            print(f"     Total Prescriptions: {total_prescriptions}")
+
+            print("  3. Fetching patient engagement data...")
+            engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date, center_name, db_name=db_name)
+            print(f"     Found {len(engagement_df)} engagement records")
+
+            metrics, action_metrics, connected_pct, not_connected_pct, action_names = calculate_patient_engagement_metrics(
+                engagement_df, pending_df, start_date, end_date
+            )
+
+            create_parmanand_sheet(
+                wb,
+                db_name,
+                prescription_df,
+                opportunities_df,
+                metrics,
+                action_metrics,
+                connected_pct,
+                not_connected_pct,
+                end_date,
+                action_names,
+                total_prescriptions
+            )
         
         # Save workbook with retry logic
         filename = f"Daily_Analytics_Report_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}.xlsx"
