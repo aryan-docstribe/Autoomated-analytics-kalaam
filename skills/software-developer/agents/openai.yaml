@@ -1,0 +1,4 @@
+name: software-developer
+display_name: Software Developer
+short_description: Implement and review code changes with reliable engineering workflow.
+default_prompt: Help me implement this engineering task safely and validate the result.
