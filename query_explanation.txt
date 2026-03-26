@@ -1,0 +1,144 @@
+====================================================
+  PATIENT ENGAGEMENT QUERY - FLOW EXPLANATION
+====================================================
+
+PURPOSE:
+--------
+Yashoda hospital ke patients ke liye clinical tasks (ip_admission, lab_test,
+referral, etc.) ka status nikalna — patient aur visit level pe — with dedup.
+
+
+====================================================
+STEP 1: BASE CTE — Raw Data Nikalna
+====================================================
+
+Table: visits_actions (va) + patient_visits (pv)
+
+Kya karta hai:
+- visits_actions se saare clinical tasks uthata hai
+- Sirf ye action_types: ip_admission, obstetrics, radiology_test, lab_test,
+  follow_up, referral, medication
+- workflow_status = 'not_advised' wale exclude
+- Date filter: va.created_at pe (IST to UTC convert karke)
+
+Status mapping:
+- workflow_status ko readable status me convert karta hai
+- Jaise: 'visited' → 'visited', 'booking' → 'booking'
+- Special case: workflow_status='new' + workflow_secondary_status='couldnt_reach' → 'not_connected'
+- Baaki sab → 'pending'
+
+Priority assign karta hai (1=best, 12=worst):
+- visited=1, booking=2, ... not_connected=11, pending=12
+- Ye priority baad me dedup ke liye use hoti hai (best status rakhne ke liye)
+
+Columns output: visit_id, patient_id, agent_id, task_type, source, status, priority, created_at
+
+
+====================================================
+STEP 2A: PATIENT LEVEL TASKS — ip_admission & obstetrics
+====================================================
+
+Table: base CTE se
+
+Kya karta hai:
+- Sirf ip_admission aur obstetrics tasks
+- DISTINCT ON (patient_id, task_type)
+  → Ek patient ka ek hi ip_admission row rakhta hai
+  → Ek patient ka ek hi obstetrics row rakhta hai
+- ORDER BY: priority (best first), then created_at DESC (latest first)
+
+Matlab: Agar ek patient ke 5 visits me ip_admission task hai, to sabse
+best status wala rakhega. Agar priority same hai to latest wala.
+
+Why patient level?
+- Admission ek patient-wide decision hai, visit-specific nahi
+- Agar patient ne 3 visits me ip_admission task create kiya, final status
+  ek hi hona chahiye (best wala)
+
+
+====================================================
+STEP 2B: VISIT LEVEL TASKS — baaki sab tasks
+====================================================
+
+Table: base CTE se
+
+Kya karta hai:
+- radiology_test, lab_test, follow_up, referral, medication, procedure
+- DISTINCT ON (visit_id, task_type)
+  → Ek visit me ek task_type ka ek hi row
+- Same priority + latest logic
+
+Why visit level?
+- Lab test ya referral visit-specific hote hain
+- Har visit ka apna alag status hona chahiye
+
+
+====================================================
+STEP 3: UNION ALL — Dono combine karo
+====================================================
+
+patient_level_tasks UNION ALL visit_level_tasks
+
+- Patient level tasks (ip_admission, obstetrics) + visit level tasks
+  (lab_test, referral, etc.) sab ek table me aa jaate hain
+
+
+====================================================
+STEP 4: FINAL SELECT — Joins & Output
+====================================================
+
+Joins:
+1. patient_visits (pv)    — visit_id se → visit_date, department, doctor_name
+2. prescriptions (pr)     — pv.prescription_id se → center_id
+3. centers (c)            — pr.center_id se → center_name, hospital_id
+4. hospitals (h)          — c.hospital_id se → hospital_name
+5. patients (p)           — patient_id se → clinical_summary, is_active
+
+Extra columns computed:
+- final_status: cost_help, insurance_loan_pending, waiting_for_doctor_reports,
+  fitness_awaited, on_medications, second_opinion → sab 'follow_up' me merge
+  Baaki status as-is rahta hai
+- admission_type, admission_urgency, admission_plan_type: sirf ip_admission tasks ke liye
+  (patients.clinical_summary JSON se)
+- trimester: sirf obstetrics tasks ke liye (clinical_summary se)
+- Dates IST me convert
+
+
+====================================================
+DATA FLOW DIAGRAM
+====================================================
+
+visits_actions ──┐
+                 ├──→ BASE (filtered + status + priority)
+patient_visits ──┘         │
+                           ├──→ patient_level_tasks (ip_admission, obstetrics)
+                           │      DISTINCT ON (patient_id, task_type)
+                           │
+                           └──→ visit_level_tasks (lab, referral, etc.)
+                                  DISTINCT ON (visit_id, task_type)
+                                         │
+                                   UNION ALL
+                                         │
+                                   FINAL SELECT
+                                         │
+                    ┌──────────┬──────────┼──────────┬──────────┐
+                    │          │          │          │          │
+              patient_visits  prescriptions  centers  hospitals  patients
+              (visit info)   (center link)  (name)   (name)    (clinical data)
+                    │          │          │          │          │
+                    └──────────┴──────────┴──────────┴──────────┘
+                                         │
+                                   OUTPUT (sorted by visit_date IST DESC)
+
+
+====================================================
+OUTPUT COLUMNS
+====================================================
+
+visit_id, patient_id, task_type, source,
+center_id, center_name, hospital_id, hospital_name,
+department, doctor_name, visit_date_ist,
+agent_id, status, final_status,
+admission_type, admission_urgency, admission_plan_type (ip_admission only),
+trimester (obstetrics only),
+last_action_date_ist, is_active

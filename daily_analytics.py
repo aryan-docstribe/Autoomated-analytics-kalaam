@@ -994,25 +994,27 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
         return action_key.replace('_', ' ').title()
     
     metrics = {}
-    
-    patient_latest_df = _build_latest_patient_scope(df, ['patient_id'])
-    action_level_df = df[df['action_type'].notna()].copy()
-    action_latest_df = _build_latest_patient_scope(action_level_df, ['patient_id', 'action_type'])
 
-    # 1. Total Opportunities
-    metrics['Total Opportunities'] = int(action_latest_df['patient_id'].nunique())
-    
-    # 2. Unique Patient Outreach
-    metrics['Unique Patient Outreach'] = int(patient_latest_df['patient_id'].nunique())
-    
-    # 3. Total Patient Educated (Connected)
+    action_level_df = df[df['action_type'].notna()].copy()
+
+    # Deduplicate to one row per call (call_history_id × patient_id) for top-level counts,
+    # matching the SQL: SELECT COUNT(DISTINCT patient_id) FROM call_history WHERE date BETWEEN ...
+    call_level_df = df.drop_duplicates(subset=['call_history_id', 'patient_id'])
+
+    # 1. Total Opportunities — COUNT(DISTINCT patient_id)
+    metrics['Total Opportunities'] = int(call_level_df['patient_id'].nunique())
+
+    # 2. Unique Patient Outreach — COUNT(DISTINCT patient_id)
+    metrics['Unique Patient Outreach'] = int(call_level_df['patient_id'].nunique())
+
+    # 3. Total Patient Educated (Connected) — COUNT(DISTINCT CASE WHEN call_status = 'connected' THEN patient_id END)
     total_connected = int(
-        patient_latest_df[patient_latest_df['call_status_norm'] == 'connected']['patient_id'].nunique()
+        call_level_df[call_level_df['call_status_norm'] == 'connected']['patient_id'].nunique()
     )
     metrics['Total Patient Educated (Connected)'] = total_connected
-    
-    # 4. Not Connected
-    total_outreach = metrics['Unique Patient Outreach']
+
+    # 4. Not Connected = Total - Connected
+    total_outreach = metrics['Total Opportunities']
     metrics['Not Connected'] = total_outreach - total_connected
     
     # Calculate percentage
@@ -1881,9 +1883,8 @@ def _build_agent_wise_metrics(engagement_df):
         if agent_df.empty:
             continue
 
-        latest_agent = _build_latest_patient_scope(agent_df, ['patient_id'])
-        outreach = int(latest_agent['patient_id'].nunique())
-        connected = int(latest_agent[latest_agent['call_status_norm'] == 'connected']['patient_id'].nunique())
+        outreach = int(agent_df['patient_id'].nunique())
+        connected = int(agent_df[agent_df['call_status_norm'] == 'connected']['patient_id'].nunique())
         not_connected = max(0, outreach - connected)
         connected_pct = _safe_pct(connected, outreach)
         not_connected_pct = _safe_pct(not_connected, outreach)

@@ -95,14 +95,16 @@ def _normalize_call_reason(value):
     return mapping.get(v, v)
 
 
-def _resolve_engagement_bucket(call_reason, workflow_status, workflow_secondary_status):
-    reason = _normalize_call_reason(call_reason)
+def _resolve_engagement_bucket(_call_reason, workflow_status, workflow_secondary_status):
+    """
+    Determine bucket using ONLY visits_actions fields (workflow_status,
+    workflow_secondary_status).  call_reason from call_history is ignored
+    because it is just what the agent typed — not the source of truth.
+    """
     status = _normalize_call_reason(workflow_status)
     secondary = _normalize_call_reason(workflow_secondary_status)
     allowed = {"visited", "booking", "follow_up", "not_interested"}
 
-    if reason in allowed:
-        return reason
     if status in allowed:
         return status
     if secondary == "not_interested":
@@ -230,9 +232,7 @@ def fetch_pending_counts(cutoff_date, level):
 
 
 def calculate_overall_metrics(df):
-    arf_df = df[df["action_type"].isin(ARF_ACTION_KEYS)].copy() if not df.empty else pd.DataFrame()
-
-    if arf_df.empty:
+    if df.empty:
         metrics = {
             "Unique Patient Outreach": 0,
             "Total Patient Educated (Connected)": 0,
@@ -255,21 +255,18 @@ def calculate_overall_metrics(df):
         }
         return metrics, action_metrics, 0, 0
 
-    work_df = arf_df.copy()
-    work_df["call_status_norm"] = work_df["call_status"].apply(_normalize_call_status)
-    work_df["resolved_bucket"] = work_df.apply(
-        lambda r: _resolve_engagement_bucket(
-            r.get("call_reason"), r.get("workflow_status"), r.get("workflow_secondary_status")
-        ),
-        axis=1,
-    )
-
+    # --- Top-level: ALL calls (not just ARF) ---
+    all_df = df.copy()
+    all_df["call_status_norm"] = all_df["call_status"].apply(_normalize_call_status)
+    # Dedup to one row per call_history_id (remove action-expansion duplicates)
+    call_level = all_df.sort_values(["call_history_id"]).drop_duplicates(subset=["call_history_id"], keep="first")
+    # Latest call per patient per day
     latest_patient_day_df = (
-        work_df.sort_values(["patient_id", "call_date", "call_history_id"], ascending=[True, True, False])
+        call_level.sort_values(["patient_id", "call_date", "call_history_id"], ascending=[True, True, False])
         .drop_duplicates(subset=["patient_id", "call_date"], keep="first")
     )
 
-    total_outreach = int(work_df["patient_id"].nunique())
+    total_outreach = int(latest_patient_day_df["patient_id"].nunique())
     total_connected = int(
         latest_patient_day_df[latest_patient_day_df["call_status_norm"] == "connected"]["patient_id"].nunique()
     )
@@ -281,6 +278,12 @@ def calculate_overall_metrics(df):
         "Not Connected": total_not_connected,
     }
 
+    # --- Action-level: only rows mapped to visits_actions with ARF action_type ---
+    arf_df = df[df["action_type"].isin(ARF_ACTION_KEYS)].copy()
+    arf_df["call_status_norm"] = arf_df["call_status"].apply(_normalize_call_status)
+    # Use call_reason from call_history (same logic as counsellor_attempts ARF)
+    arf_df["resolved_bucket"] = arf_df["call_reason"].apply(_normalize_call_reason)
+
     action_metrics = {}
     priority_map = {"visited": 1, "booking": 2, "follow_up": 3, "not_interested": 4}
     for action_name in ARF_ACTIONS:
@@ -288,7 +291,7 @@ def calculate_overall_metrics(df):
             "Radiology": "radiology_test",
             "Lab Test": "lab_test",
         }[action_name]
-        action_df = work_df[work_df["action_type"] == action_key].copy()
+        action_df = arf_df[arf_df["action_type"] == action_key].copy()
 
         if action_df.empty:
             action_metrics[action_name] = {
@@ -318,13 +321,12 @@ def calculate_overall_metrics(df):
         outreach = int(priority_df["patient_id"].nunique())
         connected = int(latest_action_df[latest_action_df["call_status_norm"] == "connected"]["patient_id"].nunique())
         not_connected = max(0, outreach - connected)
-        connected_priority_df = priority_df[priority_df["call_status_norm"] == "connected"]
 
-        completed = int(connected_priority_df[connected_priority_df["resolved_bucket"] == "visited"]["patient_id"].nunique())
-        bookings = int(connected_priority_df[connected_priority_df["resolved_bucket"] == "booking"]["patient_id"].nunique())
-        follow_up = int(connected_priority_df[connected_priority_df["resolved_bucket"] == "follow_up"]["patient_id"].nunique())
+        completed = int(priority_df[priority_df["resolved_bucket"] == "visited"]["patient_id"].nunique())
+        bookings = int(priority_df[priority_df["resolved_bucket"] == "booking"]["patient_id"].nunique())
+        follow_up = int(priority_df[priority_df["resolved_bucket"] == "follow_up"]["patient_id"].nunique())
         not_interested = int(
-            connected_priority_df[connected_priority_df["resolved_bucket"] == "not_interested"]["patient_id"].nunique()
+            priority_df[priority_df["resolved_bucket"] == "not_interested"]["patient_id"].nunique()
         )
 
         action_metrics[action_name] = {
@@ -344,31 +346,38 @@ def calculate_overall_metrics(df):
 
 
 def build_counsellor_metrics(df):
-    arf_df = df[df["action_type"].isin(ARF_ACTION_KEYS)].copy() if not df.empty else pd.DataFrame()
-
-    if arf_df.empty:
+    if df.empty:
         return {}
 
-    work_df = arf_df.copy()
-    work_df["call_status_norm"] = work_df["call_status"].apply(_normalize_call_status)
-    work_df["resolved_bucket"] = work_df.apply(
-        lambda r: _resolve_engagement_bucket(
-            r.get("call_reason"), r.get("workflow_status"), r.get("workflow_secondary_status")
-        ),
-        axis=1,
-    )
-    work_df["action_name"] = work_df["action_type"].apply(_normalize_action_name)
-    work_df["priority"] = work_df["resolved_bucket"].map({"visited": 1, "booking": 2, "follow_up": 3, "not_interested": 4}).fillna(99)
+    # Top-level per agent: ALL calls (not just ARF)
+    all_df = df.copy()
+    all_df["call_status_norm"] = all_df["call_status"].apply(_normalize_call_status)
+    # Dedup action-expansion
+    all_call_level = all_df.sort_values(["call_history_id"]).drop_duplicates(subset=["call_history_id"], keep="first")
+
+    # ARF rows for action-level metrics
+    arf_df = df[df["action_type"].isin(ARF_ACTION_KEYS)].copy()
+    if arf_df.empty:
+        return {}
+    arf_df["call_status_norm"] = arf_df["call_status"].apply(_normalize_call_status)
+    arf_df["resolved_bucket"] = arf_df["call_reason"].apply(_normalize_call_reason)
+    arf_df["action_name"] = arf_df["action_type"].apply(_normalize_action_name)
+    arf_df["priority"] = arf_df["resolved_bucket"].map({"visited": 1, "booking": 2, "follow_up": 3, "not_interested": 4}).fillna(99)
+
     metrics_by_agent = {}
-    for agent in sorted(work_df["counsellor_name"].dropna().unique().tolist()):
-        agent_df = work_df[work_df["counsellor_name"] == agent].copy()
+    for agent in sorted(all_call_level["counsellor_name"].dropna().unique().tolist()):
+        # Top-level: from all calls
+        agent_all = all_call_level[all_call_level["counsellor_name"] == agent].copy()
         latest_agent = (
-            agent_df.sort_values(["patient_id", "call_date", "call_history_id"], ascending=[True, True, False])
+            agent_all.sort_values(["patient_id", "call_date", "call_history_id"], ascending=[True, True, False])
             .drop_duplicates(subset=["patient_id", "call_date"], keep="first")
         )
         outreach = int(latest_agent["patient_id"].nunique())
         connected = int(latest_agent[latest_agent["call_status_norm"] == "connected"]["patient_id"].nunique())
         not_connected = max(0, outreach - connected)
+
+        # Action-level: from ARF rows only
+        agent_df = arf_df[arf_df["counsellor_name"] == agent].copy()
 
         action_metrics = {}
         for action_name in ARF_ACTIONS:
@@ -396,17 +405,15 @@ def build_counsellor_metrics(df):
                 action_df.sort_values(["patient_id", "call_date", "call_history_id"], ascending=[True, True, False])
                 .drop_duplicates(subset=["patient_id", "call_date"], keep="first")
             )
-            connected_priority_df = priority_df[priority_df["call_status_norm"] == "connected"]
-
             a_outreach = int(priority_df["patient_id"].nunique())
             a_connected = int(latest_action_df[latest_action_df["call_status_norm"] == "connected"]["patient_id"].nunique())
             a_not_connected = max(0, a_outreach - a_connected)
 
-            completed = int(connected_priority_df[connected_priority_df["resolved_bucket"] == "visited"]["patient_id"].nunique())
-            bookings = int(connected_priority_df[connected_priority_df["resolved_bucket"] == "booking"]["patient_id"].nunique())
-            follow_up = int(connected_priority_df[connected_priority_df["resolved_bucket"] == "follow_up"]["patient_id"].nunique())
+            completed = int(priority_df[priority_df["resolved_bucket"] == "visited"]["patient_id"].nunique())
+            bookings = int(priority_df[priority_df["resolved_bucket"] == "booking"]["patient_id"].nunique())
+            follow_up = int(priority_df[priority_df["resolved_bucket"] == "follow_up"]["patient_id"].nunique())
             not_interested = int(
-                connected_priority_df[connected_priority_df["resolved_bucket"] == "not_interested"]["patient_id"].nunique()
+                priority_df[priority_df["resolved_bucket"] == "not_interested"]["patient_id"].nunique()
             )
 
             action_metrics[action_name] = {

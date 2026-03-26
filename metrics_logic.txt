@@ -1,0 +1,164 @@
+MONTHLY METRICS REPORT - Logic & Flow
+======================================
+
+Tables Used:
+- call_history (main table)
+- visits_actions (for IPD metrics)
+
+Date Filter (all metrics):
+- created_at converted to IST (Asia/Kolkata)
+- Filtered: 1st of month to last day of month
+
+
+------------------------------------------------------------------------
+1. TOTAL CALL ATTEMPTS
+------------------------------------------------------------------------
+Flow: call_history -> count unique call id per day -> sum all days
+
+Query:
+  SELECT COALESCE(SUM(daily_count), 0)
+  FROM (
+      SELECT (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date AS call_date,
+             COUNT(DISTINCT ch.id) AS daily_count
+      FROM call_history ch
+      WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+      GROUP BY (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date
+  ) sub
+
+Logic: Har din ki unique call IDs count karo, fir poore month ka sum.
+
+
+------------------------------------------------------------------------
+2. CONNECTED CALLS
+------------------------------------------------------------------------
+Flow: call_history (call_status = 'connected') -> count unique call id per day -> sum
+
+Query:
+  SELECT COALESCE(SUM(daily_count), 0)
+  FROM (
+      SELECT (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date AS call_date,
+             COUNT(DISTINCT ch.id) AS daily_count
+      FROM call_history ch
+      WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+        AND LOWER(ch.call_status) = 'connected'
+      GROUP BY (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date
+  ) sub
+
+Logic: Same as Total Attempts but sirf connected calls count hoti hain.
+
+
+------------------------------------------------------------------------
+3. CONNECTIVITY
+------------------------------------------------------------------------
+Flow: No query - calculated from above two
+
+Formula: (Connected Calls / Total Call Attempts) * 100
+
+Logic: Simple percentage - kitni calls connect hui total me se.
+
+
+------------------------------------------------------------------------
+4. UNIQUE PATIENTS OUTREACHED
+------------------------------------------------------------------------
+Flow: call_history -> count distinct patient_id for the month
+
+Query:
+  SELECT COUNT(DISTINCT patient_id)
+  FROM call_history ch
+  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+
+Logic: Poore month me kitne unique patients ko call ki gayi (day wise nahi, month level unique).
+
+
+------------------------------------------------------------------------
+5. PATIENTS EDUCATED (CONNECTED)
+------------------------------------------------------------------------
+Flow: call_history (call_status = 'connected') -> count distinct patient_id
+
+Query:
+  SELECT COUNT(DISTINCT patient_id)
+  FROM call_history ch
+  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+    AND LOWER(ch.call_status) = 'connected'
+
+Logic: Unique patients jinse call connected hui us month me.
+
+
+------------------------------------------------------------------------
+6. OPD APPOINTMENTS
+------------------------------------------------------------------------
+Flow: call_history (workflow_id = OPD, call_reason = 'booking') -> count distinct patient_id
+
+Query:
+  SELECT COUNT(DISTINCT patient_id)
+  FROM call_history ch
+  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+    AND ch.workflow_id = '6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215'
+    AND ch.call_reason = 'booking'
+
+Logic: OPD workflow wale patients jinka call_reason 'booking' hai.
+
+
+------------------------------------------------------------------------
+7. OPD VISITS
+------------------------------------------------------------------------
+Flow: call_history (workflow_id = OPD, call_reason = 'visited') -> count distinct patient_id
+
+Query:
+  SELECT COUNT(DISTINCT patient_id)
+  FROM call_history ch
+  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+    AND ch.workflow_id = '6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215'
+    AND ch.call_reason = 'visited'
+
+Logic: OPD workflow wale patients jinka call_reason 'visited' hai.
+
+
+------------------------------------------------------------------------
+8. CARE IMPACT RATE
+------------------------------------------------------------------------
+Flow: No query - calculated from above metrics
+
+Formula: (OPD Appointments + OPD Visits + IPD Appointments + IPD Visits) / Unique Patients Outreached * 100
+
+Logic: Total bookings + visits (OPD + IPD dono) divide by unique patients outreached.
+
+
+------------------------------------------------------------------------
+9. ADMISSIONS DONE (IPD)
+------------------------------------------------------------------------
+Flow: call_history -> meta_data.selected_actions -> visits_actions table
+      Filter: action_type = 'ip_admission', workflow_status = 'visited'
+
+Query:
+  SELECT COUNT(DISTINCT ch.patient_id)
+  FROM call_history ch
+  JOIN LATERAL jsonb_array_elements_text(ch.meta_data->'selected_actions') AS sa(action_id) ON true
+  JOIN visits_actions va ON va.id = sa.action_id::uuid
+  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
+    AND ch.workflow_id = '8498276c-1f83-4057-bfd5-f2d427f910c5'
+    AND va.action_type = 'ip_admission'
+    AND va.workflow_status = 'visited'
+
+Logic:
+  1. call_history me IPD workflow_id wale records lo
+  2. Unke meta_data->selected_actions me action IDs hain
+  3. Ye IDs visits_actions table ki id se match karo
+  4. visits_actions me check karo: action_type = 'ip_admission'
+  5. workflow_status = 'visited' -> Admission Done count
+     workflow_status = 'booking' -> IPD Appointment count (used in Care Impact Rate)
+
+
+------------------------------------------------------------------------
+WORKFLOW IDs:
+------------------------------------------------------------------------
+OPD: 6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215
+IPD: 8498276c-1f83-4057-bfd5-f2d427f910c5
+
+
+------------------------------------------------------------------------
+TOTAL COLUMN:
+------------------------------------------------------------------------
+- Numeric metrics: Simple sum of all months
+- Connectivity: Recalculated as total connected / total attempts * 100
+- Care Impact Rate: Recalculated as total (bookings+visits) / total unique patients * 100
