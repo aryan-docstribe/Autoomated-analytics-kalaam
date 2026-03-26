@@ -20,13 +20,12 @@ load_dotenv()
 OPD_WORKFLOW_ID = '6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215'
 IPD_WORKFLOW_ID = '8498276c-1f83-4057-bfd5-f2d427f910c5'
 
-# Months config: (label, year, month)
+# Months config: (label, year, month, custom_end_day or None)
 MONTHS = [
-    ('November', 2025, 11),
-    ('December', 2025, 12),
-    ('January', 2026, 1),
-    ('February', 2026, 2),
-    ('March', 2026, 3),
+    ('December', 2025, 12, None),
+    ('January', 2026, 1, None),
+    ('February', 2026, 2, None),
+    ('March', 2026, 3, 26),
 ]
 
 # Colors for connectivity cells (based on value ranges)
@@ -73,8 +72,8 @@ def get_db_connection():
     return psycopg2.connect(**conn_kwargs)
 
 
-def get_month_range(year, month):
-    last_day = calendar.monthrange(year, month)[1]
+def get_month_range(year, month, custom_end_day=None):
+    last_day = custom_end_day or calendar.monthrange(year, month)[1]
     start = f'{year}-{month:02d}-01'
     end = f'{year}-{month:02d}-{last_day:02d}'
     return start, end
@@ -84,8 +83,8 @@ def fetch_metrics(conn):
     cur = conn.cursor()
     results = {}
 
-    for label, year, month in MONTHS:
-        start, end = get_month_range(year, month)
+    for label, year, month, custom_end in MONTHS:
+        start, end = get_month_range(year, month, custom_end)
 
         # Total Call Attempts: count of unique call IDs per day, summed across the month
         # Each row in call_history is a call attempt; we count unique id per day then sum
@@ -135,73 +134,47 @@ def fetch_metrics(conn):
         """, (start, end))
         patients_educated = cur.fetchone()[0]
 
-        # OPD Appointments (booking with OPD workflow + non-ip_admission tasks from IPD workflow)
+        # Task-based metrics from visits_actions using status_action_date
+        # Counts when booking/visit ACTUALLY happened in that month
+
+        # OPD Appointments: booking + visited (visited patients were also booked)
         cur.execute("""
-            SELECT COUNT(DISTINCT patient_id) FROM (
-                SELECT patient_id
-                FROM call_history ch
-                WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-                  AND ch.workflow_id = %s
-                  AND ch.call_reason = 'booking'
-                UNION
-                SELECT ch.patient_id
-                FROM call_history ch
-                JOIN LATERAL jsonb_array_elements_text(ch.meta_data->'selected_actions') AS sa(action_id) ON true
-                JOIN visits_actions va ON va.id = sa.action_id::uuid
-                WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-                  AND ch.workflow_id = %s
-                  AND va.action_type != 'ip_admission'
-                  AND va.workflow_status = 'booking'
-            ) combined
-        """, (start, end, OPD_WORKFLOW_ID, start, end, IPD_WORKFLOW_ID))
+            SELECT COUNT(DISTINCT va.patient_id)
+            FROM visits_actions va
+            WHERE va.action_type IN ('radiology_test','lab_test','follow_up','referral','medication','procedure','obstetrics')
+              AND va.workflow_status IN ('booking', 'visited')
+              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+        """, (start, end))
         opd_appointments = cur.fetchone()[0]
 
-        # OPD Visits (visited with OPD workflow + non-ip_admission tasks from IPD workflow)
+        # OPD Visits: only visited
         cur.execute("""
-            SELECT COUNT(DISTINCT patient_id) FROM (
-                SELECT patient_id
-                FROM call_history ch
-                WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-                  AND ch.workflow_id = %s
-                  AND ch.call_reason = 'visited'
-                UNION
-                SELECT ch.patient_id
-                FROM call_history ch
-                JOIN LATERAL jsonb_array_elements_text(ch.meta_data->'selected_actions') AS sa(action_id) ON true
-                JOIN visits_actions va ON va.id = sa.action_id::uuid
-                WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-                  AND ch.workflow_id = %s
-                  AND va.action_type != 'ip_admission'
-                  AND va.workflow_status = 'visited'
-            ) combined
-        """, (start, end, OPD_WORKFLOW_ID, start, end, IPD_WORKFLOW_ID))
+            SELECT COUNT(DISTINCT va.patient_id)
+            FROM visits_actions va
+            WHERE va.action_type IN ('radiology_test','lab_test','follow_up','referral','medication','procedure','obstetrics')
+              AND va.workflow_status = 'visited'
+              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+        """, (start, end))
         opd_visits = cur.fetchone()[0]
 
-        # IPD Appointments (booking): join call_history -> meta_data.selected_actions -> visits_actions
-        # where action_type='ip_admission' and workflow_status='booking'
+        # Admissions Booked: ip_admission booking + visited (visited patients were also booked)
         cur.execute("""
-            SELECT COUNT(DISTINCT ch.patient_id)
-            FROM call_history ch
-            JOIN LATERAL jsonb_array_elements_text(ch.meta_data->'selected_actions') AS sa(action_id) ON true
-            JOIN visits_actions va ON va.id = sa.action_id::uuid
-            WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-              AND ch.workflow_id = %s
-              AND va.action_type = 'ip_admission'
-              AND va.workflow_status = 'booking'
-        """, (start, end, IPD_WORKFLOW_ID))
+            SELECT COUNT(DISTINCT va.patient_id)
+            FROM visits_actions va
+            WHERE va.action_type = 'ip_admission'
+              AND va.workflow_status IN ('booking', 'visited')
+              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+        """, (start, end))
         ipd_appointments = cur.fetchone()[0]
 
-        # IPD Visits: same join but workflow_status='visited'
+        # Admissions Done: ip_admission only visited
         cur.execute("""
-            SELECT COUNT(DISTINCT ch.patient_id)
-            FROM call_history ch
-            JOIN LATERAL jsonb_array_elements_text(ch.meta_data->'selected_actions') AS sa(action_id) ON true
-            JOIN visits_actions va ON va.id = sa.action_id::uuid
-            WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-              AND ch.workflow_id = %s
-              AND va.action_type = 'ip_admission'
+            SELECT COUNT(DISTINCT va.patient_id)
+            FROM visits_actions va
+            WHERE va.action_type = 'ip_admission'
               AND va.workflow_status = 'visited'
-        """, (start, end, IPD_WORKFLOW_ID))
+              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+        """, (start, end))
         ipd_visits = cur.fetchone()[0]
 
         # Care Impact Rate = opd_appointments / patients_educated (connected) * 100
@@ -228,7 +201,7 @@ def fetch_metrics(conn):
 
     # Cross-month unique patients for Total column (not sum of monthly)
     all_start = get_month_range(MONTHS[0][1], MONTHS[0][2])[0]
-    all_end = get_month_range(MONTHS[-1][1], MONTHS[-1][2])[1]
+    all_end = get_month_range(MONTHS[-1][1], MONTHS[-1][2], MONTHS[-1][3])[1]
 
     cur.execute("""
         SELECT COUNT(DISTINCT patient_id)
@@ -330,7 +303,7 @@ def create_excel(results):
         # Month values
         total_val = 0
         month_values = []
-        for i, (label, _, _) in enumerate(MONTHS):
+        for i, (label, _, _, _) in enumerate(MONTHS):
             val = results[label][metric_key]
             month_values.append(val)
             if not is_pct:
@@ -406,7 +379,7 @@ def main():
     conn.close()
 
     print("\nMetrics Summary:")
-    for label, _, _ in MONTHS:
+    for label, _, _, _ in MONTHS:
         m = results[label]
         print(f"\n{label}:")
         print(f"  Total Call Attempts: {m['total_attempts']}")
