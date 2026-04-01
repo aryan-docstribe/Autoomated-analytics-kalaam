@@ -134,56 +134,82 @@ def fetch_metrics(conn):
         """, (start, end))
         patients_educated = cur.fetchone()[0]
 
-        # Task-based metrics from visits_actions using status_action_date
-        # Counts when booking/visit ACTUALLY happened in that month
+        # Task-based metrics — exact big query logic (single combined query)
+        # patient_level: ip_admission, obstetrics (DISTINCT ON patient_id, task_type)
+        # visit_level: radiology_test, lab_test, follow_up, referral, medication (DISTINCT ON visit_id, task_type)
+        # final_status maps cost_help/insurance/etc to follow_up
 
-        # OPD Appointments: booking + visited (visited patients were also booked)
+        start_utc = f"{start} 00:00:00"
+        end_utc = f"{end} 23:59:59"
+
         cur.execute("""
-            SELECT COUNT(DISTINCT va.patient_id)
-            FROM visits_actions va
-            WHERE va.action_type IN ('radiology_test','lab_test','follow_up','referral','medication','procedure','obstetrics')
-              AND va.workflow_status IN ('booking', 'visited')
-              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-        """, (start, end))
-        opd_appointments = cur.fetchone()[0]
+            WITH base AS (
+                SELECT va.visit_id, va.patient_id, va.action_type AS task_type,
+                    CASE
+                        WHEN va.workflow_status = 'visited' THEN 'visited'
+                        WHEN va.workflow_status = 'booking' THEN 'booking'
+                        WHEN va.workflow_status IN ('cost_help','insurance_loan_pending','waiting_for_doctor_reports',
+                            'fitness_awaited','on_medications','second_opinion') THEN 'follow_up'
+                        WHEN va.workflow_status = 'follow_up' THEN 'follow_up'
+                        WHEN va.workflow_status = 'not_interested' THEN 'not_interested'
+                        WHEN va.workflow_status = 'new' AND va.workflow_secondary_status = 'couldnt_reach' THEN 'not_connected'
+                        ELSE 'pending'
+                    END AS final_status,
+                    CASE
+                        WHEN va.workflow_status = 'visited' THEN 1
+                        WHEN va.workflow_status = 'booking' THEN 2
+                        WHEN va.workflow_status = 'cost_help' THEN 3
+                        WHEN va.workflow_status = 'insurance_loan_pending' THEN 4
+                        WHEN va.workflow_status = 'waiting_for_doctor_reports' THEN 5
+                        WHEN va.workflow_status = 'fitness_awaited' THEN 6
+                        WHEN va.workflow_status = 'on_medications' THEN 7
+                        WHEN va.workflow_status = 'second_opinion' THEN 8
+                        WHEN va.workflow_status = 'follow_up' THEN 9
+                        WHEN va.workflow_status = 'not_interested' THEN 10
+                        WHEN va.workflow_status = 'new' AND va.workflow_secondary_status = 'couldnt_reach' THEN 11
+                        ELSE 12
+                    END AS priority,
+                    va.created_at
+                FROM visits_actions va
+                WHERE va.action_type IN ('ip_admission','obstetrics','radiology_test','lab_test','follow_up','referral','medication')
+                  AND va.workflow_status <> 'not_advised'
+                  AND va.created_at >= (%s::timestamp AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC')
+                  AND va.created_at < (%s::timestamp AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC')
+            ),
+            patient_level AS (
+                SELECT DISTINCT ON (patient_id, task_type) patient_id, task_type, final_status
+                FROM base WHERE task_type IN ('ip_admission','obstetrics')
+                ORDER BY patient_id, task_type, priority, created_at DESC
+            ),
+            visit_level AS (
+                SELECT DISTINCT ON (visit_id, task_type) patient_id, task_type, final_status
+                FROM base WHERE task_type IN ('radiology_test','lab_test','follow_up','referral','medication')
+                ORDER BY visit_id, task_type, priority, created_at DESC
+            ),
+            combined AS (
+                SELECT * FROM patient_level UNION ALL SELECT * FROM visit_level
+            )
+            SELECT
+                COUNT(DISTINCT CASE WHEN task_type != 'ip_admission' AND final_status IN ('booking','visited') THEN patient_id END),
+                COUNT(DISTINCT CASE WHEN task_type != 'ip_admission' AND final_status = 'visited' THEN patient_id END),
+                COUNT(DISTINCT CASE WHEN task_type = 'ip_admission' AND final_status IN ('booking','visited') THEN patient_id END),
+                COUNT(DISTINCT CASE WHEN task_type = 'ip_admission' AND final_status = 'visited' THEN patient_id END)
+            FROM combined
+        """, (start_utc, end_utc))
+        row = cur.fetchone()
+        opd_appointments = row[0]
+        opd_visits = row[1]
+        ipd_appointments = row[2]
+        ipd_visits = row[3]
 
-        # OPD Visits: only visited
-        cur.execute("""
-            SELECT COUNT(DISTINCT va.patient_id)
-            FROM visits_actions va
-            WHERE va.action_type IN ('radiology_test','lab_test','follow_up','referral','medication','procedure','obstetrics')
-              AND va.workflow_status = 'visited'
-              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-        """, (start, end))
-        opd_visits = cur.fetchone()[0]
+        # Care Impact Rate = (booking + visited) / connected * 100
+        total_booking_visited = opd_appointments + opd_visits + ipd_appointments + ipd_visits
+        care_impact = round((total_booking_visited / patients_educated * 100), 0) if patients_educated > 0 else 0
 
-        # Admissions Booked: ip_admission booking + visited (visited patients were also booked)
-        cur.execute("""
-            SELECT COUNT(DISTINCT va.patient_id)
-            FROM visits_actions va
-            WHERE va.action_type = 'ip_admission'
-              AND va.workflow_status IN ('booking', 'visited')
-              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-        """, (start, end))
-        ipd_appointments = cur.fetchone()[0]
-
-        # Admissions Done: ip_admission only visited
-        cur.execute("""
-            SELECT COUNT(DISTINCT va.patient_id)
-            FROM visits_actions va
-            WHERE va.action_type = 'ip_admission'
-              AND va.workflow_status = 'visited'
-              AND (va.status_action_date AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
-        """, (start, end))
-        ipd_visits = cur.fetchone()[0]
-
-        # Care Impact Rate = opd_appointments / patients_educated (connected) * 100
-        care_impact = round((opd_appointments / patients_educated * 100), 0) if patients_educated > 0 else 0
-
-        # Admissions Booked = IPD bookings
+        # Admissions Booked = IPD bookings (booking + visited)
         admissions_booked = ipd_appointments
 
-        # Admissions Done = IPD visits
+        # Admissions Done = IPD visits only
         admissions = ipd_visits
 
         results[label] = {
@@ -319,9 +345,9 @@ def create_excel(results):
             total_connected_sum = sum(results[m[0]]['connected_calls'] for m in MONTHS)
             total_val = round(total_connected_sum / total_attempts_sum * 100) if total_attempts_sum > 0 else 0
         elif is_pct and metric_key == 'care_impact':
-            total_opd_appts = sum(results[m[0]]['opd_appointments'] for m in MONTHS)
+            total_bv = sum(results[m[0]]['opd_appointments'] + results[m[0]]['opd_visits'] + results[m[0]]['admissions_booked'] + results[m[0]]['admissions'] for m in MONTHS)
             total_educated = results['_total_patients_educated']
-            total_val = round(total_opd_appts / total_educated * 100) if total_educated > 0 else 0
+            total_val = round(total_bv / total_educated * 100) if total_educated > 0 else 0
 
         for i, val in enumerate(month_values):
             col_idx = i + 2

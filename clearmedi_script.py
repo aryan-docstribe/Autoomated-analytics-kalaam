@@ -160,17 +160,30 @@ def create_iho_table(center_df):
         'PCMH': 'Lovely'   # ✅ NEW IHO
     }
 
-    
+    numeric_rows = {0, 1, 3, 5, 6, 7}
+    pct_rows = {2, 4, 8}
+
+    def _default_metric_values():
+        vals = []
+        for idx in range(len(METRIC_HEADERS)):
+            vals.append(0 if idx in numeric_rows else "0%")
+        return vals
+
+    def _get_vals(col_name):
+        if col_name in center_df.columns:
+            return center_df[col_name].tolist()
+        return _default_metric_values()
+
     iho_data = {'Metrics': METRIC_HEADERS}
     
     # Process combined Camps + Post-Discharge for each IHO
     for center in ['Sushmita', 'Anjana', 'Anushka', 'Sharon', 'Lovely', 'Total']:
         if center == 'Sushmita':
             # Combine CMMH + CMRH from both Camps and Post-Discharge
-            cmmh_camp = center_df['CMMH'].tolist()
-            cmrh_camp = center_df['CMRH'].tolist()
-            cmmh_pd = center_df['\nCMMH'].tolist()
-            cmrh_pd = center_df['\nCMRH'].tolist()
+            cmmh_camp = _get_vals('CMMH')
+            cmrh_camp = _get_vals('CMRH')
+            cmmh_pd = _get_vals('\nCMMH')
+            cmrh_pd = _get_vals('\nCMRH')
             
             combined = []
             for i in range(len(cmmh_camp)):
@@ -187,8 +200,8 @@ def create_iho_table(center_df):
             
         elif center == 'Total':
             # Combine Camps Total + Post-Discharge Total
-            camp_total = center_df['Total'].tolist()
-            pd_total = center_df['\nTotal'].tolist()
+            camp_total = _get_vals('Total')
+            pd_total = _get_vals('\nTotal')
             
             combined = []
             for i in range(len(camp_total)):
@@ -205,8 +218,8 @@ def create_iho_table(center_df):
             
         else:
             original_name = [k for k, v in center_mapping.items() if v == center][0]
-            camp_vals = center_df[original_name].tolist()
-            pd_vals = center_df[f'\n{original_name}'].tolist()
+            camp_vals = _get_vals(original_name)
+            pd_vals = _get_vals(f'\n{original_name}')
 
             
             combined = []

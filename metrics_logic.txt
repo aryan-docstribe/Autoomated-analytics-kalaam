@@ -2,18 +2,22 @@ MONTHLY METRICS REPORT - Logic & Flow
 ======================================
 
 Tables Used:
-- call_history (main table)
-- visits_actions (for IPD metrics)
+- call_history (for call-based metrics: attempts, connected, outreach, educated)
+- visits_actions (for task-based metrics: OPD, IPD, admissions)
 
-Date Filter (all metrics):
-- created_at converted to IST (Asia/Kolkata)
-- Filtered: 1st of month to last day of month
+Date Range: 1st Dec 2025 to 26th Mar 2026
+- Dec, Jan, Feb: full month (1st to last day)
+- March: 1st to 26th
+
+Note: OPD/IPD metrics show CURRENT STATUS of tasks created in that month,
+not what happened during that month. Status history is not tracked in DB.
 
 
 ------------------------------------------------------------------------
 1. TOTAL CALL ATTEMPTS
 ------------------------------------------------------------------------
-Flow: call_history -> count unique call id per day -> sum all days
+Source: call_history
+Flow: count unique call id per day -> sum all days
 
 Query:
   SELECT COALESCE(SUM(daily_count), 0)
@@ -31,7 +35,8 @@ Logic: Har din ki unique call IDs count karo, fir poore month ka sum.
 ------------------------------------------------------------------------
 2. CONNECTED CALLS
 ------------------------------------------------------------------------
-Flow: call_history (call_status = 'connected') -> count unique call id per day -> sum
+Source: call_history
+Flow: same as above but call_status = 'connected'
 
 Query:
   SELECT COALESCE(SUM(daily_count), 0)
@@ -44,36 +49,36 @@ Query:
       GROUP BY (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date
   ) sub
 
-Logic: Same as Total Attempts but sirf connected calls count hoti hain.
+Logic: Same as Total Attempts but sirf connected calls.
 
 
 ------------------------------------------------------------------------
 3. CONNECTIVITY
 ------------------------------------------------------------------------
-Flow: No query - calculated from above two
-
+Source: Calculated
 Formula: (Connected Calls / Total Call Attempts) * 100
-
-Logic: Simple percentage - kitni calls connect hui total me se.
 
 
 ------------------------------------------------------------------------
 4. UNIQUE PATIENTS OUTREACHED
 ------------------------------------------------------------------------
-Flow: call_history -> count distinct patient_id for the month
+Source: call_history
+Flow: count distinct patient_id for the month
 
 Query:
   SELECT COUNT(DISTINCT patient_id)
   FROM call_history ch
   WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
 
-Logic: Poore month me kitne unique patients ko call ki gayi (day wise nahi, month level unique).
+Logic: Poore month me kitne unique patients ko call ki gayi.
+Total column: Cross-month unique (Dec-Mar sab mila ke unique, sum nahi).
 
 
 ------------------------------------------------------------------------
 5. PATIENTS EDUCATED (CONNECTED)
 ------------------------------------------------------------------------
-Flow: call_history (call_status = 'connected') -> count distinct patient_id
+Source: call_history
+Flow: count distinct patient_id where call_status = 'connected'
 
 Query:
   SELECT COUNT(DISTINCT patient_id)
@@ -81,84 +86,138 @@ Query:
   WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
     AND LOWER(ch.call_status) = 'connected'
 
-Logic: Unique patients jinse call connected hui us month me.
+Logic: Unique patients jinse call connected hui.
+Total column: Cross-month unique (Dec-Mar sab mila ke unique, sum nahi).
 
 
 ------------------------------------------------------------------------
-6. OPD APPOINTMENTS
+6. OPD APPOINTMENTS & 7. OPD VISITS
 ------------------------------------------------------------------------
-Flow: call_history (workflow_id = OPD, call_reason = 'booking') -> count distinct patient_id
+Source: visits_actions (direct, NOT via call_history)
+Flow: Big query logic — visit-level dedup with priority
 
-Query:
-  SELECT COUNT(DISTINCT patient_id)
-  FROM call_history ch
-  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
-    AND ch.workflow_id = '6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215'
-    AND ch.call_reason = 'booking'
+Query (combined with IPD in single query):
+  WITH base AS (
+      SELECT va.visit_id, va.patient_id, va.action_type AS task_type,
+          -- final_status: visited, booking, follow_up (merged), not_interested, not_connected, pending
+          -- priority: visited=1, booking=2, cost_help=3, ... pending=12
+      FROM visits_actions va
+      WHERE va.action_type IN ('ip_admission','obstetrics','radiology_test','lab_test','follow_up','referral','medication')
+        AND va.workflow_status <> 'not_advised'
+        AND va.created_at >= ({start} AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC')
+        AND va.created_at < ({end} AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC')
+  ),
+  -- OPD tasks: visit-level dedup (best status per visit+task_type)
+  visit_level AS (
+      SELECT DISTINCT ON (visit_id, task_type) patient_id, task_type, final_status
+      FROM base WHERE task_type IN ('radiology_test','lab_test','follow_up','referral','medication')
+      ORDER BY visit_id, task_type, priority, created_at DESC
+  ),
+  -- IPD tasks: patient-level dedup (best status per patient+task_type)
+  patient_level AS (
+      SELECT DISTINCT ON (patient_id, task_type) patient_id, task_type, final_status
+      FROM base WHERE task_type IN ('ip_admission','obstetrics')
+      ORDER BY patient_id, task_type, priority, created_at DESC
+  ),
+  combined AS (SELECT * FROM patient_level UNION ALL SELECT * FROM visit_level)
 
-Logic: OPD workflow wale patients jinka call_reason 'booking' hai.
+  -- OPD Appointments: non-ip_admission tasks with booking OR visited
+  SELECT COUNT(DISTINCT CASE WHEN task_type != 'ip_admission' AND final_status IN ('booking','visited') THEN patient_id END)
+  -- OPD Visits: non-ip_admission tasks with visited only
+  SELECT COUNT(DISTINCT CASE WHEN task_type != 'ip_admission' AND final_status = 'visited' THEN patient_id END)
 
+OPD Appointment Logic:
+  - visits_actions me obstetrics, radiology_test, lab_test, follow_up, referral, medication tasks
+  - Visit-level dedup: ek visit me ek task_type ka best status (priority se)
+  - Unique patient_id count jinka final_status 'booking' ya 'visited' hai
+  - Visited wale bhi appointment me count hote hain (pehle booked the)
 
-------------------------------------------------------------------------
-7. OPD VISITS
-------------------------------------------------------------------------
-Flow: call_history (workflow_id = OPD, call_reason = 'visited') -> count distinct patient_id
+OPD Visit Logic:
+  - Same dedup, but sirf 'visited' status wale count
 
-Query:
-  SELECT COUNT(DISTINCT patient_id)
-  FROM call_history ch
-  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
-    AND ch.workflow_id = '6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215'
-    AND ch.call_reason = 'visited'
+Priority Order (best to worst):
+  1. visited
+  2. booking
+  3. cost_help
+  4. insurance_loan_pending
+  5. waiting_for_doctor_reports
+  6. fitness_awaited
+  7. on_medications
+  8. second_opinion
+  9. follow_up
+  10. not_interested
+  11. not_connected (new + couldnt_reach)
+  12. pending (everything else)
 
-Logic: OPD workflow wale patients jinka call_reason 'visited' hai.
+final_status Mapping:
+  cost_help, insurance_loan_pending, waiting_for_doctor_reports,
+  fitness_awaited, on_medications, second_opinion -> all mapped to 'follow_up'
 
 
 ------------------------------------------------------------------------
 8. CARE IMPACT RATE
 ------------------------------------------------------------------------
-Flow: No query - calculated from above metrics
+Source: Calculated
+Formula: (OPD Appointments + OPD Visits + IPD Booked + IPD Done) / Patients Educated (Connected) * 100
 
-Formula: (OPD Appointments + OPD Visits + IPD Appointments + IPD Visits) / Unique Patients Outreached * 100
-
-Logic: Total bookings + visits (OPD + IPD dono) divide by unique patients outreached.
+Total column: sum of all (booking+visited) / cross-month unique connected patients * 100
 
 
 ------------------------------------------------------------------------
-9. ADMISSIONS DONE (IPD)
+9. ADMISSIONS BOOKED (IPD)
 ------------------------------------------------------------------------
-Flow: call_history -> meta_data.selected_actions -> visits_actions table
-      Filter: action_type = 'ip_admission', workflow_status = 'visited'
+Source: visits_actions (same combined query as OPD)
+Flow: patient-level dedup, ip_admission only
 
-Query:
-  SELECT COUNT(DISTINCT ch.patient_id)
-  FROM call_history ch
-  JOIN LATERAL jsonb_array_elements_text(ch.meta_data->'selected_actions') AS sa(action_id) ON true
-  JOIN visits_actions va ON va.id = sa.action_id::uuid
-  WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN {start} AND {end}
-    AND ch.workflow_id = '8498276c-1f83-4057-bfd5-f2d427f910c5'
-    AND va.action_type = 'ip_admission'
-    AND va.workflow_status = 'visited'
+Query (from combined query above):
+  COUNT(DISTINCT CASE WHEN task_type = 'ip_admission' AND final_status IN ('booking','visited') THEN patient_id END)
 
 Logic:
-  1. call_history me IPD workflow_id wale records lo
-  2. Unke meta_data->selected_actions me action IDs hain
-  3. Ye IDs visits_actions table ki id se match karo
-  4. visits_actions me check karo: action_type = 'ip_admission'
-  5. workflow_status = 'visited' -> Admission Done count
-     workflow_status = 'booking' -> IPD Appointment count (used in Care Impact Rate)
+  - visits_actions me ip_admission tasks
+  - Patient-level dedup: ek patient ka best status (priority se)
+  - Unique patient_id count jinka final_status 'booking' ya 'visited' hai
+  - Visited wale bhi booked me count (pehle booked the)
 
 
 ------------------------------------------------------------------------
-WORKFLOW IDs:
+10. ADMISSIONS DONE (IPD)
 ------------------------------------------------------------------------
-OPD: 6c5aff0f-ca94-4d82-a87b-fa7cb8c3f215
-IPD: 8498276c-1f83-4057-bfd5-f2d427f910c5
+Source: visits_actions (same combined query)
+
+Query:
+  COUNT(DISTINCT CASE WHEN task_type = 'ip_admission' AND final_status = 'visited' THEN patient_id END)
+
+Logic: Same dedup, but sirf 'visited' status wale count.
 
 
 ------------------------------------------------------------------------
-TOTAL COLUMN:
+TOTAL COLUMN LOGIC:
 ------------------------------------------------------------------------
-- Numeric metrics: Simple sum of all months
-- Connectivity: Recalculated as total connected / total attempts * 100
-- Care Impact Rate: Recalculated as total (bookings+visits) / total unique patients * 100
+- Total Call Attempts: Sum of all months
+- Connected Calls: Sum of all months
+- Connectivity: total connected / total attempts * 100 (recalculated)
+- Unique Patients Outreached: Cross-month unique (NOT sum, separate query Dec 1 - Mar 26)
+- Patients Educated: Cross-month unique (NOT sum, separate query Dec 1 - Mar 26)
+- OPD Appointments: Sum of all months
+- OPD Visits: Sum of all months
+- Care Impact Rate: sum(all booking+visited) / cross-month unique connected * 100
+- Admissions Booked: Sum of all months
+- Admissions Done: Sum of all months
+
+
+------------------------------------------------------------------------
+DATA SOURCE SUMMARY:
+------------------------------------------------------------------------
+call_history based (actual call data):
+  - Total Call Attempts
+  - Connected Calls
+  - Connectivity
+  - Unique Patients Outreached
+  - Patients Educated (Connected)
+
+visits_actions based (task status - current snapshot, not historical):
+  - OPD Appointments
+  - OPD Visits
+  - Admissions Booked
+  - Admissions Done
+  - Care Impact Rate (uses both: visits_actions for numerator, call_history for denominator)

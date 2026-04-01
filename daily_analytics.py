@@ -959,7 +959,55 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
         if conn:
             conn.close()
 
-def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
+def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=None, user_emails=None):
+    """
+    Fetch top-line patient engagement counts directly from call_history so
+    outreach/connected exactly follows DISTINCT patient_id SQL logic.
+    """
+    conn = None
+    try:
+        conn = get_db_connection()
+        query = """
+        SELECT
+            COUNT(DISTINCT ch.patient_id) AS patients_outreached,
+            COUNT(DISTINCT CASE
+                WHEN ch.call_status = 'connected'
+                THEN ch.patient_id
+            END) AS connected,
+            COUNT(DISTINCT CASE
+                WHEN ch.call_reason = 'visited'
+                THEN ch.patient_id
+            END) AS completed,
+            COUNT(DISTINCT CASE
+                WHEN ch.call_reason = 'booking'
+                THEN ch.patient_id
+            END) AS bookings
+        FROM public.call_history ch
+        WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+        """
+
+        cur = conn.cursor()
+        cur.execute(query, (start_date, end_date))
+        row = cur.fetchone() or (0, 0, 0, 0)
+        return {
+            'patients_outreached': int(row[0] or 0),
+            'connected': int(row[1] or 0),
+            'completed': int(row[2] or 0),
+            'bookings': int(row[3] or 0),
+        }
+    except Exception as e:
+        print(f"Error fetching patient engagement topline counts: {e}")
+        return {
+            'patients_outreached': 0,
+            'connected': 0,
+            'completed': 0,
+            'bookings': 0,
+        }
+    finally:
+        if conn:
+            conn.close()
+
+def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date, topline_counts=None):
     """Calculate patient engagement metrics"""
     df = df.copy()
     df['call_status_norm'] = df['call_status'].apply(_normalize_call_status)
@@ -997,24 +1045,29 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
 
     action_level_df = df[df['action_type'].notna()].copy()
 
-    # Deduplicate to one row per call (call_history_id × patient_id) for top-level counts,
-    # matching the SQL: SELECT COUNT(DISTINCT patient_id) FROM call_history WHERE date BETWEEN ...
-    call_level_df = df.drop_duplicates(subset=['call_history_id', 'patient_id'])
+    # Top-level metrics must match:
+    # COUNT(DISTINCT patient_id),
+    # COUNT(DISTINCT CASE WHEN call_status = 'connected' THEN patient_id END)
+    # from call_history for the selected IST date range.
+    if topline_counts is not None:
+        total_outreach = int(topline_counts.get('patients_outreached', 0))
+        total_connected = int(topline_counts.get('connected', 0))
+    else:
+        total_outreach = int(df['patient_id'].nunique())
+        call_status_exact = (
+            df['call_status']
+              .fillna('')
+              .astype(str)
+              .str.strip()
+              .str.lower()
+        )
+        total_connected = int(df.loc[call_status_exact == 'connected', 'patient_id'].nunique())
 
-    # 1. Total Opportunities — COUNT(DISTINCT patient_id)
-    metrics['Total Opportunities'] = int(call_level_df['patient_id'].nunique())
-
-    # 2. Unique Patient Outreach — COUNT(DISTINCT patient_id)
-    metrics['Unique Patient Outreach'] = int(call_level_df['patient_id'].nunique())
-
-    # 3. Total Patient Educated (Connected) — COUNT(DISTINCT CASE WHEN call_status = 'connected' THEN patient_id END)
-    total_connected = int(
-        call_level_df[call_level_df['call_status_norm'] == 'connected']['patient_id'].nunique()
-    )
+    metrics['Total Opportunities'] = total_outreach
+    metrics['Unique Patient Outreach'] = total_outreach
     metrics['Total Patient Educated (Connected)'] = total_connected
 
     # 4. Not Connected = Total - Connected
-    total_outreach = metrics['Total Opportunities']
     metrics['Not Connected'] = total_outreach - total_connected
     
     # Calculate percentage
@@ -1512,23 +1565,10 @@ def create_patient_engagement_sheet(
     # Row 2: Empty
     row = 3
     
-    # Rows 3-6: Overall Metrics 
+    # Overall headline metrics
     # Label spans A:B, Value spans C:E
-    
-    # Row 3: Total Opportunities
-    ws.merge_cells(f'A{row}:B{row}')
-    ws.merge_cells(f'C{row}:E{row}')
-    ws[f'A{row}'] = 'Total Opportunities'
-    ws[f'C{row}'] = metrics['Total Opportunities']
-    apply_cell_style(ws[f'A{row}'], align_h='center', bold=True)
-    apply_cell_style(ws[f'C{row}'], align_h='center', bold=True)
-    
-    apply_cell_style(ws[f'B{row}']) # Apply border to merged cells
-    apply_cell_style(ws[f'D{row}'])
-    apply_cell_style(ws[f'E{row}'])
-    row += 1
-    
-    # Row 4: Unique Patient Outreach
+
+    # Row 3: Unique Patient Outreach
     ws.merge_cells(f'A{row}:B{row}')
     ws.merge_cells(f'C{row}:E{row}')
     ws[f'A{row}'] = 'Unique Patient Outreach'
@@ -1541,7 +1581,7 @@ def create_patient_engagement_sheet(
     apply_cell_style(ws[f'E{row}'])
     row += 1
     
-    # Row 5: Total Patient Educated (Connected) - Light Blue
+    # Row 4: Total Patient Educated (Connected) - Light Blue
     ws.merge_cells(f'A{row}:B{row}')
     ws.merge_cells(f'C{row}:E{row}')
     ws[f'A{row}'] = 'Total Patient Educated (Connected)'
@@ -1555,7 +1595,7 @@ def create_patient_engagement_sheet(
     apply_cell_style(ws[f'E{row}'], bg_color=COLORS['light_blue'])
     row += 1
     
-    # Row 6: Not Connected - Peach
+    # Row 5: Not Connected - Peach
     ws.merge_cells(f'A{row}:B{row}')
     ws.merge_cells(f'C{row}:E{row}')
     ws[f'A{row}'] = 'Not Connected'
@@ -2103,13 +2143,10 @@ def create_avg_outreach_sheet(wb, engagement_df):
     if engagement_df.empty:
         return
 
-    day_df = engagement_df.copy()
+    # Dedup to one row per call first (remove action-level duplicates)
+    day_df = engagement_df.drop_duplicates(subset=['call_history_id', 'patient_id']).copy()
     day_df['agent'] = day_df['agent_first_name'].fillna('Unknown')
-    latest = (
-        day_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
-              .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
-    )
-    grouped = latest.groupby('call_date').agg(
+    grouped = day_df.groupby('call_date').agg(
         active_counsellors=('agent', 'nunique'),
         outreach=('patient_id', 'nunique')
     ).reset_index().sort_values('call_date')
@@ -2323,8 +2360,9 @@ def create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date):
         avg_attempts = 0
     else:
         uniq_calls = engagement_df[['call_history_id', 'call_date']].dropna(subset=['call_history_id']).drop_duplicates()
-        total_days = max((end_date - start_date).days + 1, 1)
-        avg_attempts = int(round(len(uniq_calls) / total_days, 0))
+        # Count actual days that had calls, not calendar days
+        actual_days = uniq_calls['call_date'].nunique()
+        avg_attempts = int(round(len(uniq_calls) / max(actual_days, 1), 0))
 
     ws['A1'] = f"Week-on-week average attempts / day trend (avg {avg_attempts} attempts/day)"
     apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
@@ -2348,14 +2386,19 @@ def create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date):
     daily['call_date'] = pd.to_datetime(daily['call_date'])
 
     start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
     daily['week_index'] = ((daily['call_date'].dt.floor('D') - start_ts).dt.days // 7).clip(lower=0)
     daily['week_start'] = start_ts + pd.to_timedelta(daily['week_index'] * 7, unit='D')
     daily['week_end'] = daily['week_start'] + pd.to_timedelta(6, unit='D')
+    # Cap week_end to actual end_date
+    daily['week_end'] = daily['week_end'].clip(upper=end_ts)
 
     weekly = daily.groupby(['week_start', 'week_end'], as_index=False).agg(
-        total_attempts=('attempts_count', 'sum')
+        total_attempts=('attempts_count', 'sum'),
+        active_days=('call_date', 'nunique')
     ).sort_values('week_start')
-    weekly['avg_attempts_per_day'] = (weekly['total_attempts'] / 7.0).round(0).astype(int)
+    # Divide by actual days with data in that week, not always 7
+    weekly['avg_attempts_per_day'] = (weekly['total_attempts'] / weekly['active_days']).round(0).astype(int)
 
     row = 4
     for _, r in weekly.iterrows():
@@ -2427,6 +2470,7 @@ def main():
         # 3. Fetch Patient Engagement Data
         print("\n3. Fetching patient engagement data...")
         engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date, center_name)
+        engagement_topline_counts = fetch_patient_engagement_topline_counts(start_date, end_date, center_name)
         combined_patient_engagement_emails = [
             'chary@kalaam.com',
             'mounica@kalaam.com',
@@ -2439,8 +2483,20 @@ def main():
             center_name,
             user_emails=combined_patient_engagement_emails
         )
+        combined_engagement_topline_counts = fetch_patient_engagement_topline_counts(
+            start_date,
+            end_date,
+            center_name,
+            user_emails=combined_patient_engagement_emails
+        )
         print(f"   Found {len(engagement_df)} engagement records")
         print(f"   Found {len(combined_engagement_df)} engagement records for selected combined users")
+        print(
+            f"   Topline (SQL distinct): outreach={engagement_topline_counts['patients_outreached']}, "
+            f"connected={engagement_topline_counts['connected']}, "
+            f"completed={engagement_topline_counts['completed']}, "
+            f"bookings={engagement_topline_counts['bookings']}"
+        )
 
         print("\n4. Fetching IPD advised daily counts...")
         ipd_daily_df = fetch_daily_ipd_advised_counts(start_date, end_date, center_name)
@@ -2453,10 +2509,10 @@ def main():
         # Calculate patient engagement metrics
         print("\nCalculating patient engagement metrics...")
         metrics, action_metrics, connected_pct, not_connected_pct, action_names = calculate_patient_engagement_metrics(
-            engagement_df, pending_df, start_date, end_date
+            engagement_df, pending_df, start_date, end_date, topline_counts=engagement_topline_counts
         )
         combined_metrics, combined_action_metrics, combined_connected_pct, combined_not_connected_pct, combined_action_names = calculate_patient_engagement_metrics(
-            combined_engagement_df, combined_pending_df, start_date, end_date
+            combined_engagement_df, combined_pending_df, start_date, end_date, topline_counts=combined_engagement_topline_counts
         )
         print("   Metrics calculated")
         
