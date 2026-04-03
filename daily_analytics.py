@@ -1083,23 +1083,38 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date, t
         action_name = format_action_name(action_key)
         action_names.append(action_name)
         action_df = action_level_df[action_level_df['action_type'] == action_key].copy()
-        latest_action_df = _build_latest_patient_scope(action_df, ['patient_id'])
-        
-        # Unique patients outreached
-        unique_outreach = int(latest_action_df['patient_id'].nunique())
-        
-        # Connected patients
-        connected_action_df = latest_action_df[latest_action_df['call_status_norm'] == 'connected']
+
+        # Unique outreach for this actionable:
+        # distinct patients where selected_actions mapped to visits_actions.action_type
+        unique_outreach = int(action_df['patient_id'].nunique())
+
+        # Connected per actionable:
+        # distinct patients where call_status is connected.
+        connected_action_df = action_df[action_df['call_status_norm'] == 'connected'].copy()
         unique_connected = int(connected_action_df['patient_id'].nunique())
-        
+
         # Not connected
-        unique_not_connected = unique_outreach - unique_connected
-        
-        # Use the latest connected actionable status per patient.
-        completed = int(connected_action_df[connected_action_df['resolved_bucket'] == 'visited']['patient_id'].nunique())
-        bookings = int(connected_action_df[connected_action_df['resolved_bucket'] == 'booking']['patient_id'].nunique())
-        follow_up = int(connected_action_df[connected_action_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique())
-        not_interested = int(connected_action_df[connected_action_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique())
+        unique_not_connected = max(0, unique_outreach - unique_connected)
+
+        # Connected breakup should come from mapped visits_actions.workflow_status
+        connected_action_df['workflow_status_norm'] = connected_action_df['workflow_status'].apply(_normalize_call_reason)
+        connected_action_df['workflow_secondary_status_norm'] = connected_action_df['workflow_secondary_status'].apply(_normalize_call_reason)
+
+        completed = int(
+            connected_action_df[connected_action_df['workflow_status_norm'] == 'visited']['patient_id'].nunique()
+        )
+        bookings = int(
+            connected_action_df[connected_action_df['workflow_status_norm'] == 'booking']['patient_id'].nunique()
+        )
+        follow_up = int(
+            connected_action_df[connected_action_df['workflow_status_norm'] == 'follow_up']['patient_id'].nunique()
+        )
+        not_interested = int(
+            connected_action_df[
+                (connected_action_df['workflow_status_norm'] == 'not_interested') |
+                (connected_action_df['workflow_secondary_status_norm'] == 'not_interested')
+            ]['patient_id'].nunique()
+        )
         
         # Care Impact Rate
         care_impact_rate = ((completed + bookings) / unique_connected * 100) if unique_connected > 0 else 0

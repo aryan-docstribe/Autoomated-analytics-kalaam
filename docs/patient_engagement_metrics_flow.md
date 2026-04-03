@@ -21,15 +21,17 @@ WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN start_date AND e
 `Total Opportunities` row hata diya gaya hai.
 
 ## 3) Actionable section ka logic (same as current script)
-- Har actionable ke liye latest patient row li jati hai.
-- `Unique Patients Outreached by Actionable` = unique patient count
-- `Unique Patients Educated (Connected)` = connected unique patients
+- `call_history.meta_data.selected_actions` se action IDs nikali jati hain.
+- In IDs ko `visits_actions.id` se map kiya jata hai.
+- Jo `visits_actions.action_type` milta hai us actionable bucket me patient count hota hai.
+- `Unique Patients Outreached by Actionable` = us actionable me unique `patient_id`
+- `Unique Patients Educated (Connected)` = us actionable me unique `patient_id` jahan `call_status = connected`
 - `Not Connected` = outreach - connected
 - Connected breakup:
-  - `Completed` (visited)
-  - `Bookings` (booking)
-  - `Follow Up`
-  - `Not Interested`
+  - `Completed` = `workflow_status = visited`
+  - `Bookings` = `workflow_status = booking`
+  - `Follow Up` = `workflow_status = follow_up`
+  - `Not Interested` = `workflow_status = not_interested` (or secondary status not_interested)
 - `Care Impact Rate` = `(Completed + Bookings) / Connected`
 - `Total Pending Opportunities` pending rules se calculate hota hai.
 
@@ -37,4 +39,3 @@ WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN start_date AND e
 - `Patient Engagement`
 - `Patient Engagement Combined`
 - `Patient Engagement ARF`
-
