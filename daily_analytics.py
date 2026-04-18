@@ -959,7 +959,7 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
         if conn:
             conn.close()
 
-def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=None, user_emails=None):
+def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=None, user_emails=None):  # noqa: ARG001
     """
     Fetch top-line patient engagement counts directly from call_history so
     outreach/connected exactly follows DISTINCT patient_id SQL logic.
@@ -967,6 +967,7 @@ def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=No
     conn = None
     try:
         conn = get_db_connection()
+        normalized_user_emails = [str(email).strip().lower() for email in (user_emails or []) if str(email).strip()]
         query = """
         SELECT
             COUNT(DISTINCT ch.patient_id) AS patients_outreached,
@@ -983,11 +984,16 @@ def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=No
                 THEN ch.patient_id
             END) AS bookings
         FROM public.call_history ch
+        LEFT JOIN public.users u ON u.id = ch.created_by_id
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+          AND (
+                COALESCE(array_length(%s::text[], 1), 0) = 0
+                OR LOWER(COALESCE(u.email, '')) = ANY(%s::text[])
+          )
         """
 
         cur = conn.cursor()
-        cur.execute(query, (start_date, end_date))
+        cur.execute(query, (start_date, end_date, normalized_user_emails, normalized_user_emails))
         row = cur.fetchone() or (0, 0, 0, 0)
         return {
             'patients_outreached': int(row[0] or 0),
@@ -1908,64 +1914,114 @@ def _safe_pct(numerator, denominator):
     return int(((numerator / denominator) * 100) + 0.5) if denominator else 0
 
 def _build_agent_wise_metrics(engagement_df):
+    """Per-agent ARF metrics with patient attribution so the SUM across
+    counsellors equals the ARF slide totals.
+
+    Strategy:
+      * Each patient is attributed to exactly ONE agent using the latest
+        call (_build_latest_patient_scope). Outreach per agent is distinct
+        patients attributed to that agent, so Σ outreach = ARF outreach.
+      * Action-level outreach uses the same attribution but scoped to
+        (patient, action_type) using the latest call for that action.
+      * Connected / Completed / Bookings / Follow Up / Not Interested are
+        defined globally (matching ARF's bucket logic on the full df),
+        then assigned to the agent that owns that patient (or
+        patient-action) via set intersection. This guarantees the sums
+        match ARF exactly while preserving ARF's bucket definitions."""
     if engagement_df.empty:
         return {}
 
     action_key_to_name = {
-        'ip_admission': 'Admissions',
+        'ip_admission': 'Admission',
         'radiology_test': 'Radiology',
         'follow_up': 'Follow Up'
     }
-    action_order = ['Admissions', 'Radiology', 'Follow Up']
+    action_order = ['Admission', 'Radiology', 'Follow Up']
 
     df = engagement_df.copy()
     df['agent'] = df['agent_first_name'].fillna('Unknown')
     df['call_status_norm'] = df['call_status'].apply(_normalize_call_status)
-    df['call_reason_norm'] = df['call_reason'].apply(_normalize_call_reason)
-    df['resolved_bucket'] = df.apply(
-        lambda r: _resolve_engagement_bucket(
-            r.get('call_reason'),
-            r.get('workflow_status'),
-            r.get('workflow_secondary_status')
-        ),
-        axis=1
+
+    # --- Global ARF-matching sets (top-level, all action types) -------------
+    global_outreach_patients = set(df['patient_id'].dropna().unique().tolist())
+    global_connected_patients = set(
+        df.loc[df['call_status_norm'] == 'connected', 'patient_id']
+          .dropna().unique().tolist()
     )
-    df = df[df['action_type'].isin(action_key_to_name.keys())].copy()
-    df['action_name'] = df['action_type'].map(action_key_to_name)
-    metrics_by_agent = {}
-    for agent in sorted(df['agent'].dropna().unique().tolist()):
-        agent_df = df[df['agent'] == agent].copy()
-        if agent_df.empty:
+
+    # --- Attribute each patient to ONE agent via latest call ----------------
+    patient_owner = (
+        _build_latest_patient_scope(df, ['patient_id'])[['patient_id', 'agent']]
+        .drop_duplicates(subset=['patient_id'])
+    )
+    owner_by_patient = dict(zip(patient_owner['patient_id'], patient_owner['agent']))
+
+    # --- Per-action global sets + per-action (patient -> agent) attribution --
+    action_level_df = df[df['action_type'].isin(action_key_to_name.keys())].copy()
+    action_level_df['action_name'] = action_level_df['action_type'].map(action_key_to_name)
+
+    per_action = {}
+    for action_name in action_order:
+        a_df = action_level_df[action_level_df['action_name'] == action_name].copy()
+        if a_df.empty:
+            per_action[action_name] = {
+                'outreach': set(), 'connected': set(),
+                'visited': set(), 'booking': set(),
+                'follow_up': set(), 'not_interested': set(),
+                'owner_by_patient': {}
+            }
             continue
 
-        outreach = int(agent_df['patient_id'].nunique())
-        connected = int(agent_df[agent_df['call_status_norm'] == 'connected']['patient_id'].nunique())
+        a_outreach = set(a_df['patient_id'].dropna().unique().tolist())
+        connected_a_df = a_df[a_df['call_status_norm'] == 'connected'].copy()
+        a_connected = set(connected_a_df['patient_id'].dropna().unique().tolist())
+
+        connected_a_df['workflow_status_norm'] = connected_a_df['workflow_status'].apply(_normalize_call_reason)
+        connected_a_df['workflow_secondary_status_norm'] = connected_a_df['workflow_secondary_status'].apply(_normalize_call_reason)
+
+        visited_set = set(connected_a_df.loc[connected_a_df['workflow_status_norm'] == 'visited', 'patient_id'].dropna().unique().tolist())
+        booking_set = set(connected_a_df.loc[connected_a_df['workflow_status_norm'] == 'booking', 'patient_id'].dropna().unique().tolist())
+        follow_up_set = set(connected_a_df.loc[connected_a_df['workflow_status_norm'] == 'follow_up', 'patient_id'].dropna().unique().tolist())
+        not_interested_set = set(connected_a_df.loc[
+            (connected_a_df['workflow_status_norm'] == 'not_interested') |
+            (connected_a_df['workflow_secondary_status_norm'] == 'not_interested'),
+            'patient_id'
+        ].dropna().unique().tolist())
+
+        latest_a = _build_latest_patient_scope(a_df, ['patient_id'])[['patient_id', 'agent']]\
+            .drop_duplicates(subset=['patient_id'])
+        a_owner = dict(zip(latest_a['patient_id'], latest_a['agent']))
+
+        per_action[action_name] = {
+            'outreach': a_outreach,
+            'connected': a_connected,
+            'visited': visited_set,
+            'booking': booking_set,
+            'follow_up': follow_up_set,
+            'not_interested': not_interested_set,
+            'owner_by_patient': a_owner
+        }
+
+    # --- Build per-agent metrics by slicing the global sets via attribution -
+    agents = sorted({v for v in owner_by_patient.values() if v is not None})
+    metrics_by_agent = {}
+    for agent in agents:
+        owned = {p for p, a in owner_by_patient.items() if a == agent}
+        outreach = len(owned & global_outreach_patients)
+        connected = len(owned & global_connected_patients)
         not_connected = max(0, outreach - connected)
-        connected_pct = _safe_pct(connected, outreach)
-        not_connected_pct = _safe_pct(not_connected, outreach)
 
         action_metrics = {}
         for action_name in action_order:
-            action_df = agent_df[agent_df['action_name'] == action_name].copy()
-            if action_df.empty:
-                action_metrics[action_name] = {
-                    'outreach': 0, 'connected': 0, 'not_connected': 0,
-                    'connected_pct': 0, 'not_connected_pct': 0,
-                    'completed': 0, 'bookings': 0, 'care_impact_rate': 0,
-                    'follow_up': 0, 'not_interested': 0
-                }
-                continue
-
-            latest_action_df = _build_latest_patient_scope(action_df, ['patient_id'])
-
-            a_outreach = int(latest_action_df['patient_id'].nunique())
-            connected_action_df = latest_action_df[latest_action_df['call_status_norm'] == 'connected']
-            a_connected = int(connected_action_df['patient_id'].nunique())
+            pa = per_action[action_name]
+            a_owned = {p for p, a in pa['owner_by_patient'].items() if a == agent}
+            a_outreach = len(a_owned & pa['outreach'])
+            a_connected = len(a_owned & pa['connected'])
             a_not_connected = max(0, a_outreach - a_connected)
-            completed = int(connected_action_df[connected_action_df['resolved_bucket'] == 'visited']['patient_id'].nunique())
-            bookings = int(connected_action_df[connected_action_df['resolved_bucket'] == 'booking']['patient_id'].nunique())
-            follow_up = int(connected_action_df[connected_action_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique())
-            not_interested = int(connected_action_df[connected_action_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique())
+            completed = len(a_owned & pa['visited'])
+            bookings = len(a_owned & pa['booking'])
+            follow_up = len(a_owned & pa['follow_up'])
+            not_interested = len(a_owned & pa['not_interested'])
             care_impact_rate = _safe_pct(completed + bookings, a_connected)
 
             action_metrics[action_name] = {
@@ -1985,8 +2041,8 @@ def _build_agent_wise_metrics(engagement_df):
             'outreach': outreach,
             'connected': connected,
             'not_connected': not_connected,
-            'connected_pct': connected_pct,
-            'not_connected_pct': not_connected_pct,
+            'connected_pct': _safe_pct(connected, outreach),
+            'not_connected_pct': _safe_pct(not_connected, outreach),
             'actions': action_metrics
         }
 
@@ -2006,7 +2062,7 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
         ws.column_dimensions['A'].width = 80
         return
 
-    action_order = ['Admissions', 'Radiology', 'Follow Up']
+    action_order = ['Admission', 'Radiology', 'Follow Up']
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
     ws['A1'] = f"Patient Engagement Performance (counsellor-wise) ({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')})"
     apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')

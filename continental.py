@@ -118,7 +118,7 @@ def fetch_continental_data(start_date, end_date, center_name=None):
     try:
         conn = get_db_connection()
 
-        # Main query: call_history joined to visits_actions for ipd workflow
+        # Main query: call_history + users only (no workflow filter)
         query = """
         SELECT
             ch.id                AS call_history_id,
@@ -127,43 +127,16 @@ def fetch_continental_data(start_date, end_date, center_name=None):
             TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))) AS counsellor_name,
             (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date AS call_date,
             ch.call_status,
-            ch.call_reason,
-            sa.action_id         AS selected_action_id,
-            va.action_type,
-            va.workflow_type,
-            COALESCE(NULLIF(TRIM(pv.department), ''), 'Unknown') AS department
+            ch.call_reason
         FROM public.call_history ch
-
-        LEFT JOIN LATERAL (
-            SELECT jsonb_array_elements_text(ch.meta_data->'selected_actions') AS action_id
-        ) sa ON ch.meta_data ? 'selected_actions'
-
-        LEFT JOIN public.visits_actions va
-            ON va.id::text = sa.action_id
-
-        LEFT JOIN public.patient_visits pv
-            ON pv.id = va.visit_id
-
-        LEFT JOIN public.prescriptions pr
-            ON pr.id = pv.prescription_id
-
-        LEFT JOIN public.centers c
-            ON c.id = pr.center_id
-
         LEFT JOIN public.users u
             ON u.id = ch.created_by_id
-
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
           AND ch.created_by_id != ALL(%s)
-          AND va.workflow_type = 'ipd'
         """
         params = [start_date, end_date, EXCLUDED_IDS]
 
-        if center_name:
-            query += "  AND c.name = %s\n"
-            params.append(center_name)
-
-        query += "ORDER BY ch.patient_id, ch.id, sa.action_id"
+        query += "ORDER BY ch.patient_id, ch.id"
 
         df = pd.read_sql(query, conn, params=params)
 
@@ -194,6 +167,26 @@ def fetch_continental_data(start_date, end_date, center_name=None):
 
         pending_df = pd.read_sql(pending_query, conn, params=p_params)
 
+        # Raw data: unique patients with latest call info + workflow_type
+        raw_query = """
+        SELECT DISTINCT ON (ch.patient_id)
+            ch.patient_id,
+            TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))) AS counsellor_name,
+            ch.call_status,
+            ch.call_reason,
+            va.workflow_type
+        FROM public.call_history ch
+        LEFT JOIN public.users u ON u.id = ch.created_by_id
+        LEFT JOIN LATERAL (
+            SELECT jsonb_array_elements_text(ch.meta_data->'selected_actions') AS action_id
+        ) sa ON ch.meta_data ? 'selected_actions'
+        LEFT JOIN public.visits_actions va ON va.id::text = sa.action_id
+        WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+          AND ch.created_by_id != ALL(%s)
+        ORDER BY ch.patient_id, ch.created_at DESC
+        """
+        raw_df = pd.read_sql(raw_query, conn, params=(start_date, end_date, EXCLUDED_IDS))
+
         # Not Interested patient details
         ni_query = """
         SELECT DISTINCT
@@ -203,20 +196,15 @@ def fetch_continental_data(start_date, end_date, center_name=None):
             ch.call_status,
             COALESCE(ch.remarks, '') AS remarks
         FROM public.call_history ch
-        LEFT JOIN LATERAL (
-            SELECT jsonb_array_elements_text(ch.meta_data->'selected_actions') AS action_id
-        ) sa ON ch.meta_data ? 'selected_actions'
-        LEFT JOIN public.visits_actions va ON va.id::text = sa.action_id
         LEFT JOIN public.users u ON u.id = ch.created_by_id
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
           AND ch.created_by_id != ALL(%s)
           AND ch.call_reason IN ('not_interested', 'notinterested')
-          AND va.workflow_type = 'ipd'
         ORDER BY counsellor_name, call_date DESC
         """
         ni_df = pd.read_sql(ni_query, conn, params=(start_date, end_date, EXCLUDED_IDS))
 
-        return df, pending_df, ni_df
+        return df, pending_df, ni_df, raw_df
 
     except Exception as e:
         print(f"Error fetching data: {e}")
@@ -228,9 +216,8 @@ def fetch_continental_data(start_date, end_date, center_name=None):
 
 def calculate_metrics_for_calls(calls_df):
     """
-    Calculate metrics from a deduplicated calls dataframe.
-    calls_df should have one row per (call_history_id) — already deduplicated.
-    Returns dict with outreach, connected, completed, bookings, follow_up, not_interested, etc.
+    Calculate metrics using simple COUNT(DISTINCT patient_id) logic per call_status/call_reason.
+    Matches: SELECT COUNT(DISTINCT CASE WHEN call_reason = 'X' THEN patient_id END)
     """
     if calls_df.empty:
         return {
@@ -240,32 +227,25 @@ def calculate_metrics_for_calls(calls_df):
             'follow_up': 0, 'not_interested': 0, 'pending': 0,
         }
 
-    outreach = int(calls_df['patient_id'].nunique())
-
-    # Connected = unique patients with at least one connected call
-    connected_mask = calls_df['call_status'].str.lower().isin(['connected', 'connect', 'connectec'])
-    connected_patients = calls_df[connected_mask]['patient_id'].unique()
-    connected = len(connected_patients)
-    not_connected = max(0, outreach - connected)
-
-    # For connected patients, take the latest call_reason per patient
-    connected_calls = calls_df[connected_mask].copy()
-    connected_calls = connected_calls.sort_values('call_date', ascending=False)
-    latest = connected_calls.drop_duplicates(subset=['patient_id'], keep='first')
-
-    # Normalize call_reason
+    # Normalize
+    df = calls_df.copy()
+    df['call_status_norm'] = df['call_status'].str.lower().str.strip()
     reason_map = {
         'notinterested': 'not_interested',
         'followup': 'follow_up',
         'follow_up_call': 'follow_up',
     }
-    latest['reason_norm'] = latest['call_reason'].str.lower().str.strip().str.replace('-', '_').str.replace(' ', '_')
-    latest['reason_norm'] = latest['reason_norm'].map(lambda x: reason_map.get(x, x))
+    df['reason_norm'] = df['call_reason'].str.lower().str.strip().str.replace('-', '_').str.replace(' ', '_')
+    df['reason_norm'] = df['reason_norm'].map(lambda x: reason_map.get(x, x))
 
-    completed = int((latest['reason_norm'] == 'visited').sum())
-    bookings = int((latest['reason_norm'] == 'booking').sum())
-    not_interested = int((latest['reason_norm'] == 'not_interested').sum())
-    follow_up = max(0, connected - completed - bookings - not_interested)
+    # Simple distinct patient_id counts — same as the SQL query
+    outreach = int(df['patient_id'].nunique())
+    connected = int(df[df['call_status_norm'].isin(['connected', 'connect', 'connectec'])]['patient_id'].nunique())
+    not_connected = max(0, outreach - connected)
+    completed = int(df[df['reason_norm'] == 'visited']['patient_id'].nunique())
+    bookings = int(df[df['reason_norm'] == 'booking']['patient_id'].nunique())
+    follow_up = int(df[df['reason_norm'] == 'follow_up']['patient_id'].nunique())
+    not_interested = int(df[df['reason_norm'] == 'not_interested']['patient_id'].nunique())
 
     return {
         'outreach': outreach,
@@ -324,7 +304,7 @@ def calculate_pending_count(pending_df_subset, end_date):
 
 def generate_continental_report(start_date, end_date, center_name=None):
     print("Fetching data...")
-    df, pending_df, ni_df = fetch_continental_data(start_date, end_date, center_name)
+    df, pending_df, ni_df, raw_df = fetch_continental_data(start_date, end_date, center_name)
 
     if df.empty:
         print("No data found for the given date range.")
@@ -334,18 +314,9 @@ def generate_continental_report(start_date, end_date, center_name=None):
     # Keep one row per call_history_id for metric counts.
     # But first, get department mapping per counsellor (pick most frequent dept).
     df['counsellor_name'] = df['counsellor_name'].fillna('Unknown').str.strip().replace('', 'Unknown')
-    df['department'] = df['department'].fillna('Unknown').str.strip().replace('', 'Unknown')
-
-    # Department mapping: per created_by_id, pick most frequent department
-    dept_map = (df.groupby('created_by_id')['department']
-                .agg(lambda x: x.value_counts().index[0])
-                .to_dict())
 
     # Deduplicate to one row per call
     calls = df.drop_duplicates(subset=['call_history_id']).copy()
-
-    # Map department to each counsellor
-    calls['department'] = calls['created_by_id'].map(dept_map).fillna('Unknown')
 
     print(f"Total unique calls: {len(calls)}, unique patients: {calls['patient_id'].nunique()}")
 
@@ -377,8 +348,6 @@ def generate_continental_report(start_date, end_date, center_name=None):
         ('Total Pending', 'pending', COLORS['orange'], COLORS['black'], True),
     ]
     n_metrics = len(METRIC_COLS)
-    total_cols = 2 + n_metrics
-    last_col = get_column_letter(total_cols)
 
     # ------------------------------------------------------------------
     # Build counsellor metrics (deduplicated calls)
@@ -389,14 +358,13 @@ def generate_continental_report(start_date, end_date, center_name=None):
     for agent_id in calls['created_by_id'].unique():
         agent_calls = calls[calls['created_by_id'] == agent_id]
         name = agent_calls.iloc[0]['counsellor_name']
-        dept = agent_calls.iloc[0]['department']
         m = calculate_metrics_for_calls(agent_calls)
 
         # Add pending
         agent_pending = pending_df[pending_df['agent_id'] == agent_id] if not pending_df.empty else pending_df.iloc[0:0]
         m['pending'] = calculate_pending_count(agent_pending, end_date)
 
-        all_counsellor_metrics.append((dept, name, agent_id, m))
+        all_counsellor_metrics.append(('', name, agent_id, m))
         seen_agent_ids.add(agent_id)
 
     # Add pending-only counsellors (no calls but have pending)
@@ -407,26 +375,16 @@ def generate_continental_report(start_date, end_date, center_name=None):
             if pending_count == 0:
                 continue
             name = agent_pending.iloc[0]['counsellor_name'] or str(agent_id)
-            dept = agent_pending.iloc[0]['department']
             m = {
                 'outreach': 0, 'connected': 0, 'connected_pct': 0,
                 'not_connected': 0, 'not_connected_pct': 0,
                 'completed': 0, 'bookings': 0, 'care_impact_rate': 0,
                 'follow_up': 0, 'not_interested': 0, 'pending': pending_count,
             }
-            all_counsellor_metrics.append((dept, name, agent_id, m))
+            all_counsellor_metrics.append(('', name, agent_id, m))
 
     # Sort by outreach descending
     all_counsellor_metrics.sort(key=lambda x: x[3]['outreach'], reverse=True)
-
-    # Group by department
-    from collections import defaultdict
-    dept_groups = defaultdict(list)
-    for dept, name, agent_id, m in all_counsellor_metrics:
-        dept_groups[dept].append((name, m))
-
-    # Sort departments by total outreach
-    dept_data = sorted(dept_groups.items(), key=lambda x: sum(m['outreach'] for _, m in x[1]), reverse=True)
 
     # Compute totals
     totals = {k: 0 for k in ['outreach', 'connected', 'not_connected', 'completed',
@@ -439,14 +397,18 @@ def generate_continental_report(start_date, end_date, center_name=None):
     totals['care_impact_rate'] = _pct_int(totals['completed'] + totals['bookings'], totals['connected'])
 
     # ==================================================================
-    # SHEET 1: IPD Report (dept-wise)
+    # SHEET 1: Patient Engagement Performance
     # ==================================================================
     ws = wb["IPD Report"]
+
+    # Column config: now starts from col A (no department col)
+    total_cols = 1 + n_metrics
+    last_col = get_column_letter(total_cols)
 
     row = 1
     ws.merge_cells(f'A{row}:{last_col}{row}')
     ws[f'A{row}'] = (
-        f"IPD \u2013 Patient Engagement Performance "
+        f"Patient Engagement Performance "
         f"({start_date.strftime('%d %b')} \u2013 {end_date.strftime('%d %b %Y')})"
     )
     sc(ws[f'A{row}'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True)
@@ -454,56 +416,42 @@ def generate_continental_report(start_date, end_date, center_name=None):
     row += 1
 
     # Header
-    ws[f'A{row}'] = 'Department'
+    ws[f'A{row}'] = 'Counsellor'
     sc(ws[f'A{row}'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True)
-    ws[f'B{row}'] = 'Counsellor'
-    sc(ws[f'B{row}'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True)
     for mi, (header, _, bg, fc, bold) in enumerate(METRIC_COLS):
-        col = get_column_letter(3 + mi)
+        col = get_column_letter(2 + mi)
         ws[f'{col}{row}'] = header
         sc(ws[f'{col}{row}'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True)
     ws.row_dimensions[row].height = 35
     row += 1
 
-    # Data rows per department
-    for dept, c_list in dept_data:
-        dept_start = row
-        for counsellor, m in c_list:
-            ws[f'B{row}'] = counsellor
-            sc(ws[f'B{row}'], bg=COLORS['light_blue_2'], bold=True)
-            for mi, (_, key, bg, fc, bold) in enumerate(METRIC_COLS):
-                col = get_column_letter(3 + mi)
-                if callable(key):
-                    ws[f'{col}{row}'] = key(m)
-                else:
-                    ws[f'{col}{row}'] = m.get(key, 0)
-                sc(ws[f'{col}{row}'], bg=bg, fc=fc, bold=bold)
-            row += 1
-        dept_end = row - 1
-        if dept_start != dept_end:
-            ws.merge_cells(f'A{dept_start}:A{dept_end}')
-        ws[f'A{dept_start}'] = dept
-        apply_cell_style(ws[f'A{dept_start}'],
-                         bg_color=COLORS['dark_green'], font_color=COLORS['white'],
-                         bold=True, align_h='center', align_v='center')
+    # Data rows per counsellor
+    for _, name, _, m in all_counsellor_metrics:
+        ws[f'A{row}'] = name
+        sc(ws[f'A{row}'], bg=COLORS['light_blue_2'], bold=True)
+        for mi, (_, key, bg, fc, bold) in enumerate(METRIC_COLS):
+            col = get_column_letter(2 + mi)
+            if callable(key):
+                ws[f'{col}{row}'] = key(m)
+            else:
+                ws[f'{col}{row}'] = m.get(key, 0)
+            sc(ws[f'{col}{row}'], bg=bg, fc=fc, bold=bold)
+        row += 1
 
     # TOTAL row
     ws[f'A{row}'] = 'TOTAL'
     sc(ws[f'A{row}'], bg=COLORS['dark_green'], fc=COLORS['white'], bold=True)
-    ws[f'B{row}'] = ''
-    sc(ws[f'B{row}'], bg=COLORS['dark_green'], fc=COLORS['white'], bold=True)
     for mi, (_, key, bg, fc, bold) in enumerate(METRIC_COLS):
-        col = get_column_letter(3 + mi)
+        col = get_column_letter(2 + mi)
         if callable(key):
             ws[f'{col}{row}'] = key(totals)
         else:
             ws[f'{col}{row}'] = totals.get(key, 0)
         sc(ws[f'{col}{row}'], bg=COLORS['dark_green'], fc=COLORS['white'], bold=True)
 
-    ws.column_dimensions['A'].width = 28
-    ws.column_dimensions['B'].width = 20
+    ws.column_dimensions['A'].width = 25
     for mi in range(n_metrics):
-        ws.column_dimensions[get_column_letter(3 + mi)].width = 18
+        ws.column_dimensions[get_column_letter(2 + mi)].width = 18
 
     # ==================================================================
     # SHEET 2: Not Interested Patients
@@ -675,7 +623,6 @@ def generate_continental_report(start_date, end_date, center_name=None):
     ws_ab.row_dimensions[ab_row].height = 35
     ab_row += 1
 
-    priority_map = {'visited': 1, 'booking': 2, 'follow_up': 3, 'not_interested': 4}
     bd_totals = {'outreach': 0, 'connected': 0, 'not_connected': 0,
                  'completed': 0, 'bookings': 0, 'follow_up': 0, 'not_interested': 0}
 
@@ -685,28 +632,14 @@ def generate_continental_report(start_date, end_date, center_name=None):
             continue
         agent_name = agent_df.iloc[0]['counsellor_name']
 
-        # Priority-based dedup: per patient, pick the best call_reason
-        agent_p = agent_df.copy()
-        agent_p['priority'] = agent_p['call_reason'].map(priority_map).fillna(99)
-        priority_df = (
-            agent_p.sort_values(['patient_id', 'call_date', 'priority', 'call_history_id'],
-                                ascending=[True, False, True, False])
-            .drop_duplicates(subset=['patient_id'], keep='first')
-        )
-        # For connected: latest call per patient
-        latest_df = (
-            agent_df.sort_values(['patient_id', 'call_date', 'call_history_id'],
-                                 ascending=[True, False, False])
-            .drop_duplicates(subset=['patient_id'], keep='first')
-        )
-
-        outreach = int(priority_df['patient_id'].nunique())
-        connected = int(latest_df[latest_df['call_status'].str.lower().isin(['connected', 'connect', 'connectec'])]['patient_id'].nunique())
+        # Simple COUNT(DISTINCT patient_id) per call_status/call_reason
+        outreach = int(agent_df['patient_id'].nunique())
+        connected = int(agent_df[agent_df['call_status'].isin(['connected', 'connect', 'connectec'])]['patient_id'].nunique())
         not_connected = max(0, outreach - connected)
-        completed = int(priority_df[priority_df['call_reason'] == 'visited']['patient_id'].nunique())
-        bookings = int(priority_df[priority_df['call_reason'] == 'booking']['patient_id'].nunique())
-        follow_up = int(priority_df[priority_df['call_reason'] == 'follow_up']['patient_id'].nunique())
-        not_interested = int(priority_df[priority_df['call_reason'] == 'not_interested']['patient_id'].nunique())
+        completed = int(agent_df[agent_df['call_reason'] == 'visited']['patient_id'].nunique())
+        bookings = int(agent_df[agent_df['call_reason'] == 'booking']['patient_id'].nunique())
+        follow_up = int(agent_df[agent_df['call_reason'] == 'follow_up']['patient_id'].nunique())
+        not_interested = int(agent_df[agent_df['call_reason'] == 'not_interested']['patient_id'].nunique())
         cir = _pct_int(completed + bookings, connected)
 
         for k, v in [('outreach', outreach), ('connected', connected), ('not_connected', not_connected),
@@ -755,6 +688,45 @@ def generate_continental_report(start_date, end_date, center_name=None):
     ws_ab.column_dimensions['A'].width = 25
     for ci in range(2, len(ab_headers) + 1):
         ws_ab.column_dimensions[get_column_letter(ci)].width = 16
+
+    # ==================================================================
+    # SHEET 5: Raw Data (unique patient-level)
+    # ==================================================================
+    ws_raw = wb.create_sheet("Raw Data")
+
+    raw_row = 1
+    raw_headers = ['Patient ID', 'Counsellor', 'Call Status', 'Call Reason', 'Workflow Type']
+    last_raw_col = get_column_letter(len(raw_headers))
+    ws_raw.merge_cells(f'A{raw_row}:{last_raw_col}{raw_row}')
+    ws_raw[f'A{raw_row}'] = (
+        f"Raw Patient Data "
+        f"({start_date.strftime('%d %b')} \u2013 {end_date.strftime('%d %b %Y')})"
+    )
+    sc(ws_raw[f'A{raw_row}'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True)
+    ws_raw.row_dimensions[raw_row].height = 28
+    raw_row += 1
+
+    for ci, h in enumerate(raw_headers, 1):
+        cell = ws_raw.cell(row=raw_row, column=ci, value=h)
+        sc(cell, bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True)
+    raw_row += 1
+
+    if not raw_df.empty:
+        for _, r in raw_df.iterrows():
+            ws_raw.cell(row=raw_row, column=1, value=str(r['patient_id']))
+            ws_raw.cell(row=raw_row, column=2, value=str(r.get('counsellor_name', '')))
+            ws_raw.cell(row=raw_row, column=3, value=str(r.get('call_status', '')))
+            ws_raw.cell(row=raw_row, column=4, value=str(r.get('call_reason', '')))
+            ws_raw.cell(row=raw_row, column=5, value=str(r.get('workflow_type', '')))
+            for ci in range(1, 6):
+                sc(ws_raw.cell(row=raw_row, column=ci))
+            raw_row += 1
+
+    ws_raw.column_dimensions['A'].width = 40
+    ws_raw.column_dimensions['B'].width = 25
+    ws_raw.column_dimensions['C'].width = 18
+    ws_raw.column_dimensions['D'].width = 18
+    ws_raw.column_dimensions['E'].width = 22
 
     # ==================================================================
     # SAVE
