@@ -26,6 +26,7 @@ joins each patient to their latest patient_visits row for doctor + department.
 """
 
 import os
+import re
 import socket
 import psycopg2
 import pandas as pd
@@ -56,8 +57,9 @@ COLORS = {
 }
 
 EXCLUDED_IDS = [
-    'msyX8YtBvBeHsXqRWxGwOBx2rQU2',
+    'msyX8YtBvBeHsXqRWxGwOBx2rQU2',  # Rishav
     'SYSTEM_TRANSFERS_AGENT_001',
+    'CdJs2fBjXkYaX1dE1yA4tDKypgN2',  # Admin User
 ]
 
 
@@ -94,6 +96,30 @@ def style(cell, bg=None, fc='000000', bold=False, ah='left', av='center', wrap=T
     if border:
         thin = Side(style='thin')
         cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+
+def normalize_dept(dept):
+    """Collapse department variants to a canonical short form.
+    Examples:
+      'UROLOGY & RENAL TRANSPLANT & ROBOTIC SURGERY' -> 'UROLOGY'
+      'DEPARTMENT OF ENT - HEAD & NECK SURGERY'      -> 'ENT'
+      'ENT & SURGICAL ONCOLOGY'                      -> 'ENT'
+      'ORTHOPEADICS, JOINT CENTER'                   -> 'ORTHOPAEDICS'
+    """
+    if dept is None:
+        return 'Unknown'
+    d = str(dept).strip().upper()
+    if not d:
+        return 'Unknown'
+    # Strip common prefix
+    d = re.sub(r'^DEPARTMENT\s+OF\s+', '', d)
+    # Take only the part before " & ", " - ", or ","
+    d = re.split(r'\s*&\s*|\s+-\s+|,', d)[0].strip()
+    # Common typo / spelling fixes
+    fixes = {
+        'ORTHOPEADICS': 'ORTHOPAEDICS',
+    }
+    return fixes.get(d, d) or 'Unknown'
 
 
 def get_date_input():
@@ -327,6 +353,7 @@ def fetch_agent_engagement(start_date, end_date):
         FROM public.call_history ch
         LEFT JOIN public.users u ON u.id = ch.created_by_id
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+          AND ch.created_by_id != ALL(%s)
     ),
     scope_patients AS (
         SELECT DISTINCT patient_id FROM calls
@@ -405,12 +432,76 @@ def fetch_agent_engagement(start_date, end_date):
     ) pv ON TRUE;
     """
     with get_db_connection() as conn:
-        df = pd.read_sql(sql, conn, params=(start_date, end_date))
+        df = pd.read_sql(sql, conn, params=(start_date, end_date, EXCLUDED_IDS))
+    if not df.empty:
+        df['department'] = df['department'].map(normalize_dept)
     return df
 
 
 # Backwards-compat alias
 fetch_ip_admission_engagement = fetch_agent_engagement
+
+
+def fetch_pending_data():
+    """Pending visits_actions tasks — restricted to ip_admission tasks
+    on the IPD workflow. Used to compute per-agent overdue task count."""
+    sql = """
+    SELECT
+        va.patient_id,
+        va.action_type,
+        va.agent_id,
+        TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS agent_name,
+        COALESCE(NULLIF(TRIM(pv.department), ''), 'Unknown') AS department,
+        va.workflow_status,
+        va.workflow_secondary_status,
+        va.follow_up_date,
+        va.created_at
+    FROM public.visits_actions va
+    LEFT JOIN public.patient_visits pv ON pv.id = va.visit_id
+    LEFT JOIN public.users u ON u.id = va.agent_id
+    WHERE va.workflow_type = 'ipd'
+      AND va.action_type   = 'ip_admission'
+      AND va.agent_id != ALL(%s)
+    """
+    with get_db_connection() as conn:
+        df = pd.read_sql(sql, conn, params=(EXCLUDED_IDS,))
+    return df
+
+
+def calculate_pending_count(pending_df, end_date):
+    """Mirrors continental.py logic — distinct overdue patients."""
+    if pending_df.empty:
+        return 0
+    ap = pending_df.copy()
+    ap['created_at']     = pd.to_datetime(ap['created_at'], utc=True, errors='coerce')
+    ap['follow_up_date'] = pd.to_datetime(ap['follow_up_date'], errors='coerce')
+
+    cutoff_new_new  = (pd.Timestamp(end_date) - pd.Timedelta(days=1)).tz_localize('UTC')
+    cutoff_followup =  pd.Timestamp(end_date) - pd.Timedelta(days=1)
+
+    pending_filtered = ap[
+        (
+            (ap['workflow_status'] == 'new') &
+            (ap['workflow_secondary_status'] == 'new') &
+            (ap['created_at'].notna()) &
+            (ap['created_at'] < cutoff_new_new)
+        ) |
+        (
+            (ap['workflow_status'].isin([
+                'follow_up', 'booking', 'insurance_loan_pending',
+                'waiting_for_doctor_reports', 'second_opinion', 'cost_help'
+            ])) &
+            (ap['follow_up_date'].notna()) &
+            (ap['follow_up_date'].dt.date <= cutoff_followup.date())
+        ) |
+        (
+            (ap['workflow_status'] == 'new') &
+            (ap['workflow_secondary_status'] == 'couldnt_reach_patient') &
+            (ap['follow_up_date'].notna()) &
+            (ap['follow_up_date'].dt.date <= cutoff_followup.date())
+        )
+    ]
+    return int(pending_filtered['patient_id'].nunique())
 
 
 def _pct_int(num, denom):
@@ -433,7 +524,7 @@ def _compute_metrics(sub):
     empty = dict(outreach=0, connected=0, connected_pct=0,
                  not_connected=0, not_connected_pct=0,
                  visited=0, booking=0, follow_up=0, not_interested=0,
-                 care_impact_rate=0)
+                 care_impact_rate=0, pending=0)
     if sub.empty:
         return empty
 
@@ -462,17 +553,20 @@ def _compute_metrics(sub):
         follow_up=follow_up,
         not_interested=not_int,
         care_impact_rate=_pct_int(visited + booking, connected),
+        pending=0,  # filled in by sheet builder via pending lookup
     )
 
 
-def build_ip_admission_analytics_sheet(wb, df, start_date, end_date):
+def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=None):
     """Patient Engagement Performance — continental.py format with Department.
 
     Layout (Department band → per-agent rows under it):
       Department | Agent | Unique Outreach | Connected (n%) | Not Connected (n%)
                  | Visited | Bookings | Care Impact Rate | Follow Up | Not Interested
+                 | Total Pending
 
     Each metric column has its own background color (per continental.py).
+    Agents with pending tasks but no calls today are also included.
     """
     ws = wb.create_sheet("Agent Engagement Analytics")
 
@@ -502,6 +596,9 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date):
         ('Not Interested',
          lambda m: m['not_interested'],
          COLORS['red'], COLORS['white'], True),
+        ('Total\nPending',
+         lambda m: m['pending'],
+         COLORS['orange'], COLORS['black'], True),
     ]
     n_metric = len(METRIC_COLS)
     n_cols = 2 + n_metric  # Department + Agent + metrics
@@ -523,14 +620,39 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date):
               bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
     ws.row_dimensions[2].height = 38
 
-    widths = [28, 22, 16, 18, 16, 12, 12, 14, 12, 16]
+    widths = [28, 22, 16, 18, 16, 12, 12, 14, 12, 16, 12]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
-    if df.empty:
+    # Pending lookup tables ----------------------------------------------------
+    # Build per-(dept, agent), per-dept, per-agent, and grand-total pending counts.
+    pending_by_dept_agent = {}
+    pending_by_dept       = {}
+    pending_by_agent      = {}
+    pending_total         = 0
+    pending_agent_meta    = {}  # agent_id -> agent_name (for pending-only rows)
+    pending_agent_dept    = {}  # agent_id -> dept (most-frequent dept)
+
+    if pending_df is not None and not pending_df.empty:
+        pdf = pending_df.copy()
+        pdf['department'] = pdf['department'].map(normalize_dept)
+
+        pending_total = calculate_pending_count(pdf, end_date)
+        for dept, sub in pdf.groupby('department', sort=False):
+            pending_by_dept[dept] = calculate_pending_count(sub, end_date)
+        for agent_id, sub in pdf.groupby('agent_id', sort=False):
+            pending_by_agent[agent_id] = calculate_pending_count(sub, end_date)
+            pending_agent_meta[agent_id] = sub.iloc[0].get('agent_name') or 'Unknown'
+            # Pick the dept with most pending tasks for this agent
+            top_dept = sub['department'].value_counts().idxmax()
+            pending_agent_dept[agent_id] = top_dept
+        for (dept, agent_id), sub in pdf.groupby(['department', 'agent_id'], sort=False):
+            pending_by_dept_agent[(dept, agent_id)] = calculate_pending_count(sub, end_date)
+
+    if df.empty and not pending_by_dept_agent:
         ws.merge_cells(f'A3:{last_col}3')
         style(ws.cell(row=3, column=1,
-                      value="No engagement data found for the selected date range."),
+                      value="No engagement or pending data found for the selected date range."),
               bg=COLORS['peach'], bold=True, ah='center')
         return
 
@@ -563,16 +685,53 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date):
             style(ws.cell(row=row, column=col, value=val),
                   bg=cell_bg, fc=cell_fc, bold=cell_bold, ah='center')
 
-    # Build (dept, agent) → metrics map and dept-level totals
-    dept_metrics = {}  # {dept: metrics}
-    dept_agent_metrics = {}  # {(dept, agent): metrics}
-    for dept, dept_df in df.groupby('department', sort=False):
-        dept_metrics[dept] = _compute_metrics(dept_df)
-        for agent, sub in dept_df.groupby('agent_name', sort=False):
-            dept_agent_metrics[(dept, agent or 'Unknown')] = _compute_metrics(sub)
+    # Build (dept, agent_name) -> (metrics, pending, agent_id?) map.
+    # First pass: agents that called today (have engagement data).
+    dept_agent_metrics = {}     # {(dept, agent_name): metrics}
+    dept_agent_pending = {}     # {(dept, agent_name): pending_count}
+    seen_agent_ids = set()
 
-    # Sort departments by their outreach DESC; within each dept, agents by outreach DESC
-    sorted_depts = sorted(dept_metrics.items(), key=lambda x: x[1]['outreach'], reverse=True)
+    if not df.empty:
+        for (dept, agent_name), sub in df.groupby(['department', 'agent_name'], sort=False):
+            metrics = _compute_metrics(sub)
+            agent_ids_in_group = sub['agent_id'].unique().tolist()
+            seen_agent_ids.update(agent_ids_in_group)
+            # Pending for this dept-agent combo: sum across this agent's IDs
+            pending = sum(
+                pending_by_dept_agent.get((dept, aid), 0)
+                for aid in agent_ids_in_group
+            )
+            metrics['pending'] = pending
+            dept_agent_metrics[(dept, agent_name or 'Unknown')] = metrics
+            dept_agent_pending[(dept, agent_name or 'Unknown')] = pending
+
+    # Add pending-only agents (have pending but no calls in date range)
+    for agent_id, pending_cnt in pending_by_agent.items():
+        if agent_id in seen_agent_ids or pending_cnt == 0:
+            continue
+        dept = pending_agent_dept.get(agent_id, 'Unknown')
+        agent_name = pending_agent_meta.get(agent_id, str(agent_id))
+        empty_m = _compute_metrics(df.iloc[0:0])  # empty
+        empty_m['pending'] = pending_cnt
+        dept_agent_metrics[(dept, agent_name)] = empty_m
+
+    # Per-dept totals — recompute with pending included
+    dept_metrics = {}
+    for dept in {d for (d, _a) in dept_agent_metrics}:
+        if df.empty:
+            base = _compute_metrics(df.iloc[0:0])
+        else:
+            dept_df = df[df['department'] == dept]
+            base = _compute_metrics(dept_df)
+        base['pending'] = pending_by_dept.get(dept, 0)
+        dept_metrics[dept] = base
+
+    # Sort departments by outreach DESC (then by pending DESC as tiebreaker for pending-only depts)
+    sorted_depts = sorted(
+        dept_metrics.items(),
+        key=lambda x: (x[1]['outreach'], x[1]['pending']),
+        reverse=True,
+    )
 
     row = 3
     for dept, dm in sorted_depts:
@@ -581,15 +740,17 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date):
         ws.row_dimensions[row].height = 22
         row += 1
 
-        # Agent rows under this department
+        # Agent rows under this department, sorted by (outreach, pending) DESC
         agents = [(a, m) for (d, a), m in dept_agent_metrics.items() if d == dept]
-        agents.sort(key=lambda x: x[1]['outreach'], reverse=True)
+        agents.sort(key=lambda x: (x[1]['outreach'], x[1]['pending']), reverse=True)
         for agent, m in agents:
             write_data_row(row, dept, agent, m)
             row += 1
 
     # Grand TOTAL
-    write_data_row(row, 'TOTAL', '', _compute_metrics(df), total_row=True)
+    grand = _compute_metrics(df)
+    grand['pending'] = pending_total
+    write_data_row(row, 'TOTAL', '', grand, total_row=True)
     ws.row_dimensions[row].height = 24
 
     ws.freeze_panes = 'A3'
@@ -633,10 +794,11 @@ def fetch_engagement_raw(start_date, end_date):
     ) sa ON ch.meta_data ? 'selected_actions'
     LEFT JOIN public.visits_actions va ON va.id::text = sa.action_id
     WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+      AND ch.created_by_id != ALL(%s)
     ORDER BY department, doctor_name, patient_name, action_type, call_time_ist;
     """
     with get_db_connection() as conn:
-        df = pd.read_sql(sql, conn, params=(start_date, end_date))
+        df = pd.read_sql(sql, conn, params=(start_date, end_date, EXCLUDED_IDS))
     return df
 
 
@@ -677,10 +839,11 @@ def fetch_excluded_patients(start_date, end_date):
     LEFT JOIN public.visits_actions va ON va.id::text = sa.action_id
     WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
       AND (p.workflow_type IS DISTINCT FROM 'ipd')
+      AND ch.created_by_id != ALL(%s)
     ORDER BY patient_workflow_type, department, doctor_name, patient_name, action_type;
     """
     with get_db_connection() as conn:
-        df = pd.read_sql(sql, conn, params=(start_date, end_date))
+        df = pd.read_sql(sql, conn, params=(start_date, end_date, EXCLUDED_IDS))
     return df
 
 
@@ -817,6 +980,10 @@ def generate_report(start_date, end_date):
         print(f"  Total: {len(ipd_df)} calls / {ipd_df['patient_id'].nunique()} unique patients / "
               f"{ipd_df['agent_id'].nunique()} agents.")
 
+    print("Fetching pending tasks (visits_actions, ipd workflow)...")
+    pending_df = fetch_pending_data()
+    print(f"  Pending raw rows: {len(pending_df)}")
+
     print("Fetching raw engagement data (per call x selected task)...")
     raw_df = fetch_engagement_raw(start_date, end_date)
     print(f"  Raw engagement rows: {len(raw_df)}")
@@ -828,7 +995,7 @@ def generate_report(start_date, end_date):
 
     wb = Workbook()
     build_report_sheet(wb, ni_df, start_date, end_date)
-    build_ip_admission_analytics_sheet(wb, ipd_df, start_date, end_date)
+    build_ip_admission_analytics_sheet(wb, ipd_df, start_date, end_date, pending_df=pending_df)
     build_engagement_raw_sheet(wb, raw_df, start_date, end_date)
     build_excluded_patients_sheet(wb, excluded_df, start_date, end_date)
 
