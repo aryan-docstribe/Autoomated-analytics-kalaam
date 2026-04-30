@@ -28,13 +28,16 @@ joins each patient to their latest patient_visits row for doctor + department.
 import os
 import re
 import socket
+import textwrap
 import psycopg2
+import psycopg2.extras
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
+from PIL import Image, ImageDraw, ImageFont
 
 load_dotenv()
 
@@ -61,6 +64,33 @@ EXCLUDED_IDS = [
     'SYSTEM_TRANSFERS_AGENT_001',
     'CdJs2fBjXkYaX1dE1yA4tDKypgN2',  # Admin User
 ]
+
+PA_MAPPING_FILE = os.path.join(os.path.dirname(__file__), 'PA doctor mapping.xlsx')
+
+
+def load_pa_mapping():
+    """Load PA → (doctor, department) from 'PA doctor mapping.xlsx'.
+    Returns two dicts keyed by lowercase email."""
+    email_doctor = {}
+    email_dept   = {}
+    if not os.path.exists(PA_MAPPING_FILE):
+        print(f"  [warn] PA mapping file not found: {PA_MAPPING_FILE}")
+        return email_doctor, email_dept
+    from openpyxl import load_workbook
+    wb = load_workbook(PA_MAPPING_FILE, read_only=True, data_only=True)
+    ws = wb.active
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        if not row or not row[0]:
+            continue
+        # File columns: PA Name | Doctor | Department | Username (email)
+        _pa_name, doctor, dept, email = (list(row) + [None, None, None, None])[:4]
+        key = str(email or '').strip().lower()
+        if not key:
+            continue
+        email_doctor[key] = (doctor or '').strip()
+        email_dept[key]   = (dept   or '').strip()
+    wb.close()
+    return email_doctor, email_dept
 
 
 def get_db_connection():
@@ -96,6 +126,346 @@ def style(cell, bg=None, fc='000000', bold=False, ah='left', av='center', wrap=T
     if border:
         thin = Side(style='thin')
         cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+
+def export_sheet_as_png(ws, out_path, font_size=18, wrap_cell_chars=40, wrap_header_chars=16):
+    """Render an openpyxl worksheet to PNG in the same style as
+    generate_analytics.py — honors merged cells, fills, bold, font color,
+    and horizontal alignment.
+    """
+    max_row = ws.max_row
+    max_col = ws.max_column
+    if max_row == 0 or max_col == 0:
+        return
+
+    # Map merged ranges: top-left -> (row_span, col_span); mark other cells covered
+    merged_span = {}
+    covered = set()
+    for mr in ws.merged_cells.ranges:
+        merged_span[(mr.min_row, mr.min_col)] = (
+            mr.max_row - mr.min_row + 1,
+            mr.max_col - mr.min_col + 1,
+        )
+        for r in range(mr.min_row, mr.max_row + 1):
+            for c in range(mr.min_col, mr.max_col + 1):
+                if (r, c) != (mr.min_row, mr.min_col):
+                    covered.add((r, c))
+
+    def _get_fill(cell):
+        try:
+            fg = cell.fill.fgColor
+            if fg is not None and fg.type == 'rgb' and fg.rgb:
+                rgb = str(fg.rgb)
+                if rgb and rgb != '00000000' and rgb.upper() != 'FFFFFFFF':
+                    return '#' + rgb[-6:]
+        except Exception:
+            pass
+        return '#FFFFFF'
+
+    def _get_font_color(cell):
+        try:
+            fc = cell.font.color
+            if fc is not None and fc.type == 'rgb' and fc.rgb:
+                return '#' + str(fc.rgb)[-6:]
+        except Exception:
+            pass
+        return '#000000'
+
+    def _get_bold(cell):
+        try:
+            return bool(cell.font.bold)
+        except Exception:
+            return False
+
+    def _get_align(_cell):
+        # All cells render center-aligned — matches the user-requested layout.
+        return 'center'
+
+    def _load_font(bold):
+        for path in (
+            'C:/Windows/Fonts/calibrib.ttf' if bold else 'C:/Windows/Fonts/calibri.ttf',
+            'C:/Windows/Fonts/arialbd.ttf'  if bold else 'C:/Windows/Fonts/arial.ttf',
+        ):
+            try:
+                return ImageFont.truetype(path, font_size)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    font_r = _load_font(False)
+    font_b = _load_font(True)
+    pad_x = int(font_size * 0.7)
+    pad_y = int(font_size * 0.5)
+    line_h = font_size + 4
+
+    _dummy = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+    def _text_w(text, fnt):
+        bb = _dummy.textbbox((0, 0), text, font=fnt)
+        return bb[2] - bb[0]
+
+    # Extract and wrap cell content
+    cell_info = {}
+    for r in range(1, max_row + 1):
+        for c in range(1, max_col + 1):
+            if (r, c) in covered:
+                continue
+            cell = ws.cell(row=r, column=c)
+            s = '' if cell.value is None else str(cell.value)
+            if r == 1:                         # title row — no wrapping
+                lines = s.split('\n') if s else ['']
+            elif r == 2:                       # header row
+                raw = s.split('\n') if '\n' in s else [s]
+                lines = []
+                for ln in raw:
+                    lines.extend(textwrap.wrap(ln, wrap_header_chars) or [''])
+            else:                              # data rows
+                raw = s.split('\n') if '\n' in s else [s]
+                lines = []
+                for ln in raw:
+                    lines.extend(textwrap.wrap(ln, wrap_cell_chars) or [''])
+            cell_info[(r, c)] = {
+                'lines': lines,
+                'fill':  _get_fill(cell),
+                'fc':    _get_font_color(cell),
+                'bold':  _get_bold(cell),
+                'align': _get_align(cell),
+                'span':  merged_span.get((r, c), (1, 1)),
+            }
+
+    # Column widths — from single-column cells
+    col_w = [0] * (max_col + 2)
+    for (r, c), info in cell_info.items():
+        rs, cs = info['span']
+        if cs != 1:
+            continue
+        fnt = font_b if info['bold'] else font_r
+        w_px = max((_text_w(ln, fnt) for ln in info['lines']), default=0) + 2 * pad_x
+        col_w[c] = max(col_w[c], w_px)
+
+    # Expand widths for multi-column merged cells that need more room
+    for (r, c), info in cell_info.items():
+        rs, cs = info['span']
+        if cs == 1:
+            continue
+        fnt = font_b if info['bold'] else font_r
+        w_needed = max((_text_w(ln, fnt) for ln in info['lines']), default=0) + 2 * pad_x
+        total = sum(col_w[cc] for cc in range(c, c + cs))
+        if total < w_needed:
+            extra = (w_needed - total + cs - 1) // cs
+            for cc in range(c, c + cs):
+                col_w[cc] += extra
+    for c in range(1, max_col + 1):
+        col_w[c] = max(col_w[c], 50)
+
+    # Row heights — from single-row cells, then expand for multi-row merged cells
+    row_h = [0] * (max_row + 2)
+    for (r, c), info in cell_info.items():
+        rs, cs = info['span']
+        if rs != 1:
+            continue
+        h_px = len(info['lines']) * line_h + 2 * pad_y
+        row_h[r] = max(row_h[r], h_px)
+    for (r, c), info in cell_info.items():
+        rs, cs = info['span']
+        if rs == 1:
+            continue
+        h_px = len(info['lines']) * line_h + 2 * pad_y
+        total = sum(row_h[rr] for rr in range(r, r + rs))
+        if total < h_px:
+            extra = (h_px - total + rs - 1) // rs
+            for rr in range(r, r + rs):
+                row_h[rr] += extra
+    for r in range(1, max_row + 1):
+        row_h[r] = max(row_h[r], line_h + 2 * pad_y)
+
+    # Absolute positions
+    x_at = [0] * (max_col + 2)
+    for c in range(1, max_col + 1):
+        x_at[c + 1] = x_at[c] + col_w[c]
+    y_at = [0] * (max_row + 2)
+    for r in range(1, max_row + 1):
+        y_at[r + 1] = y_at[r] + row_h[r]
+    img_w, img_h = x_at[max_col + 1], y_at[max_row + 1]
+    if img_w <= 0 or img_h <= 0:
+        return
+
+    def _hex2rgb(h):
+        h = h.lstrip('#')
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+    img = Image.new('RGB', (img_w, img_h), 'white')
+    draw = ImageDraw.Draw(img)
+    BORDER = (180, 180, 180)
+
+    for (r, c), info in cell_info.items():
+        rs, cs = info['span']
+        x0, y0 = x_at[c], y_at[r]
+        w = sum(col_w[cc] for cc in range(c, c + cs))
+        h = sum(row_h[rr] for rr in range(r, r + rs))
+        draw.rectangle([x0, y0, x0 + w - 1, y0 + h - 1],
+                       fill=_hex2rgb(info['fill']), outline=BORDER)
+
+        lines = info['lines']
+        if not lines or lines == ['']:
+            continue
+        fnt = font_b if info['bold'] else font_r
+        fc = _hex2rgb(info['fc'])
+        block_h = len(lines) * line_h
+        y_cur = y0 + max(pad_y, (h - block_h) // 2)
+        for ln in lines:
+            tw_px = _text_w(ln, fnt)
+            if info['align'] == 'center':
+                tx = x0 + (w - tw_px) // 2
+            elif info['align'] == 'right':
+                tx = x0 + w - pad_x - tw_px
+            else:
+                tx = x0 + pad_x
+            draw.text((tx, y_cur), ln, font=fnt, fill=fc)
+            y_cur += line_h
+
+    img.save(out_path)
+
+
+def export_ipd_assigned_png(ws, out_path):
+    """Render the 'IPD Assigned' sheet to PNG using the exact logic from
+    generate_analytics.py — merged first two cols for dept/total rows, fonts
+    sized for screenshot sharing, every cell centered.
+    """
+    # Read cell values + fill colours
+    sheet_data  = []
+    cell_colors = []
+    for ws_row in ws.iter_rows():
+        values, colors = [], []
+        for cell in ws_row:
+            values.append(str(cell.value) if cell.value is not None else "")
+            fill_rgb = None
+            try:
+                fg = cell.fill.fgColor
+                if fg.type == "rgb" and fg.rgb not in ("00000000", "FFFFFFFF", "FF000000"):
+                    fill_rgb = "#" + fg.rgb[2:]
+            except Exception:
+                pass
+            colors.append(fill_rgb or "#FFFFFF")
+        sheet_data.append(values)
+        cell_colors.append(colors)
+
+    if len(sheet_data) < 2:
+        return
+
+    col_headers = sheet_data[1]   # row 2 is the column header (row 1 is the title)
+    data_rows   = sheet_data[2:]
+    color_rows  = cell_colors[2:]
+    n_rows = len(data_rows)
+    n_cols = len(col_headers)
+
+    FONT_SIZE = 26
+    PAD_X     = int(FONT_SIZE * 0.8)
+    PAD_Y     = int(FONT_SIZE * 0.5)
+
+    def load_font(bold=False):
+        for path in (
+            "C:/Windows/Fonts/calibrib.ttf" if bold else "C:/Windows/Fonts/calibri.ttf",
+            "C:/Windows/Fonts/arialbd.ttf"  if bold else "C:/Windows/Fonts/arial.ttf",
+        ):
+            try:
+                return ImageFont.truetype(path, FONT_SIZE)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    font      = load_font(bold=False)
+    font_bold = load_font(bold=True)
+
+    def text_wh(text, fnt):
+        dummy = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        bb = dummy.textbbox((0, 0), text, font=fnt)
+        return bb[2] - bb[0], bb[3] - bb[1]
+
+    def multiline_w(text, fnt):
+        return max(text_wh(line, fnt)[0] for line in text.split('\n'))
+
+    def hex2rgb(h):
+        h = h.lstrip('#')
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+    WRAP_COLS  = set(range(n_cols - 3, n_cols))
+    WRAP_WIDTH = 10
+    wrapped_headers = []
+    for c, h in enumerate(col_headers):
+        if c in WRAP_COLS:
+            wrapped_headers.append('\n'.join(textwrap.wrap(str(h), WRAP_WIDTH)))
+        else:
+            wrapped_headers.append(str(h))
+
+    MERGE_FIRST_N = 2
+    col_w = []
+    for c in range(n_cols):
+        w = multiline_w(wrapped_headers[c], font_bold)
+        for r_idx, row in enumerate(data_rows):
+            is_merged_row = color_rows[r_idx][0] in ("#FFF2CC", "#D6E4F0")
+            if is_merged_row and c < MERGE_FIRST_N:
+                continue
+            is_bold = is_merged_row
+            w = max(w, text_wh(str(row[c]), font_bold if is_bold else font)[0])
+        col_w.append(w + 2 * PAD_X)
+
+    line_h      = text_wh("Ag", font_bold)[1]
+    hdr_lines   = max(wh.count('\n') + 1 for wh in wrapped_headers)
+    TITLE_H     = line_h + 2 * PAD_Y + 8
+    HDR_H       = hdr_lines * line_h + 2 * PAD_Y
+    DATA_ROW_H  = line_h + 2 * PAD_Y
+
+    img_w = sum(col_w)
+    img_h = TITLE_H + HDR_H + n_rows * DATA_ROW_H
+
+    img  = Image.new("RGB", (img_w, img_h), "white")
+    draw = ImageDraw.Draw(img)
+    BORDER = (180, 180, 180)
+
+    def draw_cell(x, y, w, h, bg_hex, text, fnt, fg=(0, 0, 0)):
+        bg = hex2rgb(bg_hex)
+        draw.rectangle([x, y, x + w - 1, y + h - 1], fill=bg, outline=BORDER)
+        lines = text.split('\n')
+        total_th = len(lines) * line_h
+        y_cur = y + (h - total_th) // 2
+        for line in lines:
+            tw, _ = text_wh(line, fnt)
+            draw.text((x + (w - tw) // 2, y_cur), line, font=fnt, fill=fg)
+            y_cur += line_h
+
+    # Title row
+    title_text = sheet_data[0][0] if sheet_data and sheet_data[0] else "PA-wise Pending Opportunities Count"
+    draw_cell(0, 0, img_w, TITLE_H, "#1F3864", title_text, font_bold, fg=(255, 255, 255))
+
+    # Column header row
+    x = 0
+    for c, hdr in enumerate(wrapped_headers):
+        draw_cell(x, TITLE_H, col_w[c], HDR_H, "#4472C4", hdr, font_bold, fg=(255, 255, 255))
+        x += col_w[c]
+
+    # Data rows
+    for r_idx, (row_vals, row_colors) in enumerate(zip(data_rows, color_rows)):
+        y        = TITLE_H + HDR_H + r_idx * DATA_ROW_H
+        bg0      = row_colors[0]
+        is_dept  = bg0 == "#FFF2CC"
+        is_grand = bg0 == "#D6E4F0"
+        is_bold  = is_dept or is_grand
+        fnt      = font_bold if is_bold else font
+        x        = 0
+
+        if is_dept or is_grand:
+            merged_w = sum(col_w[:MERGE_FIRST_N])
+            draw_cell(x, y, merged_w, DATA_ROW_H, bg0, row_vals[0], fnt)
+            x += merged_w
+            for c in range(MERGE_FIRST_N, n_cols):
+                draw_cell(x, y, col_w[c], DATA_ROW_H, row_colors[c], row_vals[c], fnt)
+                x += col_w[c]
+        else:
+            for c, val in enumerate(row_vals):
+                draw_cell(x, y, col_w[c], DATA_ROW_H, row_colors[c], val, fnt)
+                x += col_w[c]
+
+    img.save(out_path)
 
 
 def normalize_dept(dept):
@@ -226,14 +596,14 @@ def build_report_sheet(wb, df, start_date, end_date):
     ws = wb.active
     ws.title = "Not Interested Patients"
 
-    headers = ['Department', 'Doctor Name', 'Agent Name', 'Client UHID', 'Patient Name',
-               'Task Type', 'Task Title', 'Remarks']
+    headers = ['Department', 'Patient Name', 'Client UHID', 'Doctor Name', 'PA Name',
+               'Task Type', 'Remarks']
     n_cols = len(headers)
     last_col = get_column_letter(n_cols)
 
     # Title
     ws.merge_cells(f'A1:{last_col}1')
-    ws['A1'] = (f"Not Interested Patients - Department / Doctor / Agent Wise  "
+    ws['A1'] = (f"Not Interested Patients - Department / Doctor / PA Wise  "
                 f"({_date_range_label(start_date, end_date)})")
     style(ws['A1'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center', size=13)
     ws.row_dimensions[1].height = 32
@@ -268,7 +638,7 @@ def build_report_sheet(wb, df, start_date, end_date):
                 ws.cell(row=row, column=1,
                         value=f"DEPARTMENT: {dept}   ({ni_dept} NI patient{'s' if ni_dept != 1 else ''})")
                 style(ws.cell(row=row, column=1), bg=COLORS['dept_band'],
-                      fc=COLORS['white'], bold=True, ah='left', size=12)
+                      fc=COLORS['white'], bold=True, ah='center', size=12)
                 ws.row_dimensions[row].height = 22
                 row += 1
                 current_dept = dept
@@ -282,7 +652,7 @@ def build_report_sheet(wb, df, start_date, end_date):
                 ws.cell(row=row, column=1,
                         value=f"   Doctor: {doc}   ({ni_doc} NI patient{'s' if ni_doc != 1 else ''})")
                 style(ws.cell(row=row, column=1), bg=COLORS['doctor_band'],
-                      fc=COLORS['black'], bold=True, ah='left')
+                      fc=COLORS['black'], bold=True, ah='center')
                 ws.row_dimensions[row].height = 20
                 row += 1
                 current_doc = doc
@@ -293,16 +663,14 @@ def build_report_sheet(wb, df, start_date, end_date):
             row_toggle = not row_toggle
 
             ws.cell(row=row, column=1, value=dept)
-            ws.cell(row=row, column=2, value=doc)
-            ws.cell(row=row, column=3, value=str(r['agent_name']) if r['agent_name'] else '')
-            ws.cell(row=row, column=4, value=str(r['client_uhid']) if r['client_uhid'] else '')
-            ws.cell(row=row, column=5, value=str(r['patient_name']) if r['patient_name'] else '')
+            ws.cell(row=row, column=2, value=str(r['patient_name']) if r['patient_name'] else '')
+            ws.cell(row=row, column=3, value=str(r['client_uhid']) if r['client_uhid'] else '')
+            ws.cell(row=row, column=4, value=doc)
+            ws.cell(row=row, column=5, value=str(r['agent_name']) if r['agent_name'] else '')
             ws.cell(row=row, column=6, value=str(r['task_type']) if r['task_type'] else '')
-            ws.cell(row=row, column=7, value=str(r['task_title']) if r['task_title'] else '')
-            ws.cell(row=row, column=8, value=str(r['remarks']) if r['remarks'] else '')
+            ws.cell(row=row, column=7, value=str(r['remarks']) if r['remarks'] else '')
             for ci in range(1, n_cols + 1):
-                ah = 'left' if ci in (1, 2, 3, 5, 7, 8) else 'center'
-                style(ws.cell(row=row, column=ci), bg=row_bg, ah=ah)
+                style(ws.cell(row=row, column=ci), bg=row_bg, ah='center')
             row += 1
 
         # Grand total
@@ -313,7 +681,7 @@ def build_report_sheet(wb, df, start_date, end_date):
               bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
         ws.row_dimensions[row].height = 24
 
-    widths = [22, 28, 22, 18, 28, 18, 40, 55]
+    widths = [22, 28, 18, 28, 22, 18, 55]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -347,6 +715,7 @@ def fetch_agent_engagement(start_date, end_date):
             ch.patient_id,
             ch.created_by_id                                                     AS agent_id,
             TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS agent_name,
+            LOWER(COALESCE(u.email, ''))                                         AS agent_email,
             ch.call_status,
             ch.call_reason,
             ch.meta_data
@@ -416,6 +785,7 @@ def fetch_agent_engagement(start_date, end_date):
         c.patient_id,
         c.agent_id,
         c.agent_name,
+        c.agent_email,
         c.call_status,
         c.call_reason,
         ps.priority_status,
@@ -451,6 +821,7 @@ def fetch_pending_data():
         va.action_type,
         va.agent_id,
         TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS agent_name,
+        LOWER(COALESCE(u.email, ''))                                         AS agent_email,
         COALESCE(NULLIF(TRIM(pv.department), ''), 'Unknown') AS department,
         va.workflow_status,
         va.workflow_secondary_status,
@@ -557,7 +928,7 @@ def _compute_metrics(sub):
     )
 
 
-def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=None):
+def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=None, pa_doctor_map=None):
     """Patient Engagement Performance — continental.py format with Department.
 
     Layout (Department band → per-agent rows under it):
@@ -612,7 +983,7 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     ws.row_dimensions[1].height = 32
 
     # Header row
-    for ci, h in enumerate(['Department', 'Agent'], 1):
+    for ci, h in enumerate(['Doctor Name', 'PA Name'], 1):
         style(ws.cell(row=2, column=ci, value=h),
               bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
     for mi, (header, *_rest) in enumerate(METRIC_COLS):
@@ -629,20 +1000,20 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     pending_by_dept_agent = {}
     pending_by_dept       = {}
     pending_by_agent      = {}
-    pending_total         = 0
     pending_agent_meta    = {}  # agent_id -> agent_name (for pending-only rows)
     pending_agent_dept    = {}  # agent_id -> dept (most-frequent dept)
+    pending_agent_email   = {}  # agent_id -> email (lowercase)
 
     if pending_df is not None and not pending_df.empty:
         pdf = pending_df.copy()
         pdf['department'] = pdf['department'].map(normalize_dept)
-
-        pending_total = calculate_pending_count(pdf, end_date)
         for dept, sub in pdf.groupby('department', sort=False):
             pending_by_dept[dept] = calculate_pending_count(sub, end_date)
         for agent_id, sub in pdf.groupby('agent_id', sort=False):
             pending_by_agent[agent_id] = calculate_pending_count(sub, end_date)
             pending_agent_meta[agent_id] = sub.iloc[0].get('agent_name') or 'Unknown'
+            em = sub.iloc[0].get('agent_email') if 'agent_email' in sub.columns else ''
+            pending_agent_email[agent_id] = str(em or '').strip().lower()
             # Pick the dept with most pending tasks for this agent
             top_dept = sub['department'].value_counts().idxmax()
             pending_agent_dept[agent_id] = top_dept
@@ -665,12 +1036,12 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
         elif dept_band:
             ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
             style(ws.cell(row=row, column=1, value=f"DEPARTMENT: {dept_val}"),
-                  bg=COLORS['dept_band'], fc=COLORS['white'], bold=True, ah='left', size=12)
+                  bg=COLORS['dept_band'], fc=COLORS['white'], bold=True, ah='center', size=12)
         else:
-            style(ws.cell(row=row, column=1, value=dept_val),
-                  bg=COLORS['light_blue_2'], bold=True, ah='left')
+            style(ws.cell(row=row, column=1, value=dept_val or ''),
+                  bg=COLORS['light_blue_2'], bold=True, ah='center')
             style(ws.cell(row=row, column=2, value=agent_val),
-                  bg=COLORS['light_blue_2'], bold=True, ah='left')
+                  bg=COLORS['light_blue_2'], bold=True, ah='center')
 
         # Metric cells with per-column color (override to total color if total_row)
         for mi, (_h, resolver, bg, fc, bold) in enumerate(METRIC_COLS):
@@ -689,7 +1060,18 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     # First pass: agents that called today (have engagement data).
     dept_agent_metrics = {}     # {(dept, agent_name): metrics}
     dept_agent_pending = {}     # {(dept, agent_name): pending_count}
+    dept_agent_doctor  = {}     # {(dept, agent_name): mapped doctor name}
     seen_agent_ids = set()
+    pa_doctor_map = pa_doctor_map or {}
+
+    def _doctor_for(sub_df):
+        if not pa_doctor_map:
+            return ''
+        for em in sub_df.get('agent_email', pd.Series(dtype=str)).dropna().unique():
+            doc = pa_doctor_map.get(str(em).strip().lower())
+            if doc:
+                return doc
+        return ''
 
     if not df.empty:
         for (dept, agent_name), sub in df.groupby(['department', 'agent_name'], sort=False):
@@ -702,8 +1084,10 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
                 for aid in agent_ids_in_group
             )
             metrics['pending'] = pending
-            dept_agent_metrics[(dept, agent_name or 'Unknown')] = metrics
-            dept_agent_pending[(dept, agent_name or 'Unknown')] = pending
+            key = (dept, agent_name or 'Unknown')
+            dept_agent_metrics[key] = metrics
+            dept_agent_pending[key] = pending
+            dept_agent_doctor[key]  = _doctor_for(sub)
 
     # Add pending-only agents (have pending but no calls in date range)
     for agent_id, pending_cnt in pending_by_agent.items():
@@ -713,7 +1097,11 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
         agent_name = pending_agent_meta.get(agent_id, str(agent_id))
         empty_m = _compute_metrics(df.iloc[0:0])  # empty
         empty_m['pending'] = pending_cnt
-        dept_agent_metrics[(dept, agent_name)] = empty_m
+        key = (dept, agent_name)
+        dept_agent_metrics[key] = empty_m
+        # Look up doctor for pending-only agents via their email
+        email = pending_agent_email.get(agent_id, '') if pending_agent_email else ''
+        dept_agent_doctor[key] = pa_doctor_map.get(email, '') if pa_doctor_map else ''
 
     # Per-dept totals — recompute with pending included
     dept_metrics = {}
@@ -733,27 +1121,432 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
         reverse=True,
     )
 
+    # Split agents: active (outreach > 0) vs zero-outreach
+    active_metrics   = {k: v for k, v in dept_agent_metrics.items() if v['outreach'] > 0}
+    inactive_metrics = {k: v for k, v in dept_agent_metrics.items() if v['outreach'] == 0}
+
+    # Recalculate dept totals for active agents only
+    active_depts = {d for (d, _) in active_metrics}
+    active_sorted_depts = sorted(
+        [(dept, dm) for dept, dm in sorted_depts if dept in active_depts],
+        key=lambda x: (x[1]['outreach'], x[1]['pending']),
+        reverse=True,
+    )
+
     row = 3
-    for dept, dm in sorted_depts:
-        # Department band row
-        write_data_row(row, dept, '', dm, dept_band=True)
+    for dept, dm in active_sorted_depts:
+        # Recalculate dept band metrics from active agents only
+        active_dept_agents = [(a, m) for (d, a), m in active_metrics.items() if d == dept]
+        if not active_dept_agents:
+            continue
+        if not df.empty:
+            dept_df = df[df['department'] == dept]
+            active_agent_names = {a for (a, _) in active_dept_agents}
+            dept_df = dept_df[dept_df['agent_name'].isin(active_agent_names)]
+            active_dm = _compute_metrics(dept_df)
+        else:
+            active_dm = _compute_metrics(df.iloc[0:0])
+        active_dm['pending'] = sum(m['pending'] for (_, m) in active_dept_agents)
+
+        write_data_row(row, dept, '', active_dm, dept_band=True)
         ws.row_dimensions[row].height = 22
         row += 1
 
-        # Agent rows under this department, sorted by (outreach, pending) DESC
-        agents = [(a, m) for (d, a), m in dept_agent_metrics.items() if d == dept]
-        agents.sort(key=lambda x: (x[1]['outreach'], x[1]['pending']), reverse=True)
-        for agent, m in agents:
-            write_data_row(row, dept, agent, m)
+        active_dept_agents.sort(key=lambda x: (x[1]['outreach'], x[1]['pending']), reverse=True)
+        for agent, m in active_dept_agents:
+            doctor = dept_agent_doctor.get((dept, agent), '') or ''
+            write_data_row(row, doctor, agent, m)
             row += 1
 
-    # Grand TOTAL
-    grand = _compute_metrics(df)
-    grand['pending'] = pending_total
+    # Grand TOTAL (active only)
+    if not df.empty and active_metrics:
+        active_agent_names_all = {a for (_, a) in active_metrics}
+        active_df = df[df['agent_name'].isin(active_agent_names_all)]
+        grand = _compute_metrics(active_df)
+    else:
+        grand = _compute_metrics(df.iloc[0:0])
+    grand['pending'] = sum(m['pending'] for m in active_metrics.values())
     write_data_row(row, 'TOTAL', '', grand, total_row=True)
     ws.row_dimensions[row].height = 24
 
     ws.freeze_panes = 'A3'
+
+    # ── Second sheet: PAs with 0 outreach ──────────────────────────────────────
+    if inactive_metrics:
+        ws2 = wb.create_sheet("PA - No Outreach")
+        last_col2 = get_column_letter(n_cols)
+
+        ws2.merge_cells(f'A1:{last_col2}1')
+        ws2['A1'] = (f"PA - No Outreach  ({_date_range_label(start_date, end_date)})")
+        style(ws2['A1'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center', size=13)
+        ws2.row_dimensions[1].height = 32
+
+        for ci, h in enumerate(['Doctor Name', 'PA Name'], 1):
+            style(ws2.cell(row=2, column=ci, value=h),
+                  bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
+        for mi, (header, *_rest) in enumerate(METRIC_COLS):
+            style(ws2.cell(row=2, column=3 + mi, value=header),
+                  bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
+        ws2.row_dimensions[2].height = 38
+
+        for i, w in enumerate(widths, 1):
+            ws2.column_dimensions[get_column_letter(i)].width = w
+
+        def write_data_row2(row, dept_val, agent_val, metrics, total_row=False, dept_band=False):
+            if total_row:
+                ws2.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+                style(ws2.cell(row=row, column=1, value=dept_val),
+                      bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
+            elif dept_band:
+                ws2.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+                style(ws2.cell(row=row, column=1, value=f"DEPARTMENT: {dept_val}"),
+                      bg=COLORS['dept_band'], fc=COLORS['white'], bold=True, ah='center', size=12)
+            else:
+                style(ws2.cell(row=row, column=1, value=dept_val or ''),
+                      bg=COLORS['light_blue_2'], bold=True, ah='center')
+                style(ws2.cell(row=row, column=2, value=agent_val),
+                      bg=COLORS['light_blue_2'], bold=True, ah='center')
+            for mi, (_h, resolver, bg, fc, bold) in enumerate(METRIC_COLS):
+                col = 3 + mi
+                val = resolver(metrics)
+                if total_row or dept_band:
+                    cell_bg = COLORS['dark_green'] if total_row else COLORS['dept_band']
+                    cell_fc = COLORS['white']
+                    cell_bold = True
+                else:
+                    cell_bg, cell_fc, cell_bold = bg, fc, bold
+                style(ws2.cell(row=row, column=col, value=val),
+                      bg=cell_bg, fc=cell_fc, bold=cell_bold, ah='center')
+
+        inactive_depts = sorted({d for (d, _) in inactive_metrics})
+        row2 = 3
+        inactive_grand_pending = 0
+        for dept in inactive_depts:
+            dept_agents = [(a, m) for (d, a), m in inactive_metrics.items() if d == dept]
+            dept_agents.sort(key=lambda x: x[1]['pending'], reverse=True)
+
+            # Dept band metrics: aggregate pending from all inactive agents in this dept
+            dept_dm = _compute_metrics(df.iloc[0:0])
+            dept_dm['pending'] = sum(m['pending'] for (_, m) in dept_agents)
+
+            write_data_row2(row2, dept, '', dept_dm, dept_band=True)
+            ws2.row_dimensions[row2].height = 22
+            row2 += 1
+            for agent, m in dept_agents:
+                doctor = dept_agent_doctor.get((dept, agent), '') or ''
+                write_data_row2(row2, doctor, agent, m)
+                row2 += 1
+                inactive_grand_pending += m['pending']
+
+        # Grand TOTAL row
+        grand2 = _compute_metrics(df.iloc[0:0])
+        grand2['pending'] = inactive_grand_pending
+        write_data_row2(row2, 'TOTAL', '', grand2, total_row=True)
+        ws2.row_dimensions[row2].height = 24
+
+        ws2.freeze_panes = 'A3'
+
+
+# ---------------------------------------------------------------------------
+# PA-wise Pending Opportunities Count (mirrors generate_analytics(1).py output)
+# ---------------------------------------------------------------------------
+
+def fetch_pa_pending_opportunities(end_date):
+    """Returns (combined_rows, unassigned_rows) for the Pending Opportunities sheet.
+
+    `end_date` — pending follow-ups are those whose follow_up_date <= end_date
+    (so the report reflects state as of the user-selected end date, not today).
+
+    combined_rows: list of (pa_name, email, dept, new_cases, followup_pending)
+      — IPD assigned users (dept from PA mapping) + Gynaec users (dept fixed).
+    unassigned_rows: list of (workflow, dept, doctor, new_cases, followup_pending).
+    """
+    ipd_new_sql = """
+        SELECT u.first_name || ' ' || u.last_name AS user_name,
+               COUNT(*) AS case_count, u.email
+        FROM patients p
+        JOIN workflows w ON p.workflow_id = w.id
+        JOIN users u ON p.agent_id = u.id
+        WHERE w.workflow_code = 'ipd'
+          AND p.workflow_status = 'new'
+          AND p.workflow_secondary_status != 'couldnt_reach'
+          AND p.agent_id IS NOT NULL
+          AND p.is_active = TRUE
+        GROUP BY u.first_name, u.last_name, u.email
+        ORDER BY case_count DESC;
+    """
+    ipd_fu_sql = """
+        SELECT u.first_name || ' ' || u.last_name AS user_name,
+               COUNT(*) AS case_count, u.email
+        FROM patients p
+        JOIN workflows w ON p.workflow_id = w.id
+        JOIN users u ON p.agent_id = u.id
+        WHERE w.workflow_code = 'ipd'
+          AND (
+              (p.workflow_status NOT IN ('new', 'not_interested', 'visited'))
+              OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                  AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+          )
+          AND p.follow_up_date <= %s
+          AND p.agent_id IS NOT NULL
+          AND p.is_active = TRUE
+        GROUP BY u.first_name, u.last_name, u.email
+        ORDER BY case_count DESC;
+    """
+    gynae_new_sql = """
+        SELECT u.first_name || ' ' || u.last_name AS user_name,
+               COUNT(DISTINCT p.id) AS case_count, u.email
+        FROM patients p
+        JOIN workflows w ON p.workflow_id = w.id
+        JOIN visits_actions va ON va.patient_id = p.id AND va.action_type = 'ip_admission'
+        JOIN users u ON p.agent_id = u.id
+        WHERE w.workflow_code = 'gynae_workflow'
+          AND p.workflow_status = 'new'
+          AND p.workflow_secondary_status != 'couldnt_reach'
+          AND p.agent_id IS NOT NULL
+          AND p.is_active = TRUE
+        GROUP BY u.first_name, u.last_name, u.email
+        ORDER BY case_count DESC;
+    """
+    gynae_fu_sql = """
+        SELECT u.first_name || ' ' || u.last_name AS user_name,
+               COUNT(DISTINCT p.id) AS case_count, u.email
+        FROM patients p
+        JOIN workflows w ON p.workflow_id = w.id
+        JOIN visits_actions va ON va.patient_id = p.id AND va.action_type = 'ip_admission'
+        JOIN users u ON p.agent_id = u.id
+        WHERE w.workflow_code = 'gynae_workflow'
+          AND (
+              (p.workflow_status NOT IN ('new', 'not_interested', 'visited'))
+              OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                  AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+          )
+          AND p.follow_up_date <= %s
+          AND p.agent_id IS NOT NULL
+          AND p.is_active = TRUE
+        GROUP BY u.first_name, u.last_name, u.email
+        ORDER BY case_count DESC;
+    """
+    unassigned_sql_template = """
+        SELECT
+            %(workflow_label)s AS workflow,
+            p.last_visit->>'department' AS department,
+            p.last_visit->>'doctor_name' AS doctor,
+            SUM(CASE WHEN p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach' THEN 1 ELSE 0 END) AS new_pending,
+            SUM(CASE WHEN (
+                    p.workflow_status NOT IN ('new', 'not_interested', 'visited')
+                    OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                        AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+                ) AND p.follow_up_date <= %(end_date)s THEN 1 ELSE 0 END) AS followup_pending
+        FROM patients p
+        JOIN workflows w ON p.workflow_id = w.id
+        {extra_join}
+        WHERE w.workflow_code = %(workflow_code)s
+          AND p.agent_id IS NULL
+          AND p.is_active = TRUE
+        GROUP BY p.last_visit->>'department', p.last_visit->>'doctor_name'
+        HAVING SUM(CASE WHEN p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach' THEN 1 ELSE 0 END) > 0
+            OR SUM(CASE WHEN (
+                    p.workflow_status NOT IN ('new', 'not_interested', 'visited')
+                    OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                        AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+                ) AND p.follow_up_date <= %(end_date)s THEN 1 ELSE 0 END) > 0
+        ORDER BY 4 DESC, 5 DESC;
+    """
+    unassigned_ipd_sql   = unassigned_sql_template.format(extra_join='')
+    unassigned_gynae_sql = unassigned_sql_template.format(
+        extra_join="JOIN visits_actions va ON va.patient_id = p.id AND va.action_type = 'ip_admission'"
+    )
+
+    with get_db_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(ipd_new_sql);                   ipd_new    = cur.fetchall()
+        cur.execute(ipd_fu_sql,   (end_date,));     ipd_fu     = cur.fetchall()
+        cur.execute(gynae_new_sql);                 gynae_new  = cur.fetchall()
+        cur.execute(gynae_fu_sql, (end_date,));     gynae_fu   = cur.fetchall()
+        cur.execute(unassigned_ipd_sql,
+                    {'workflow_label': 'IPD',    'workflow_code': 'ipd',            'end_date': end_date})
+        unassigned_ipd = cur.fetchall()
+        cur.execute(unassigned_gynae_sql,
+                    {'workflow_label': 'Gynaec', 'workflow_code': 'gynae_workflow', 'end_date': end_date})
+        unassigned_gynae = cur.fetchall()
+        cur.close()
+
+    # Merge IPD new + fu by email
+    from collections import defaultdict
+    ipd_merged = defaultdict(lambda: [0, 0, ''])
+    for name, cnt, email in ipd_new:
+        key = (email or '').strip().lower() or f"__noemail__{name}"
+        ipd_merged[key][0] = cnt
+        ipd_merged[key][2] = name
+    for name, cnt, email in ipd_fu:
+        key = (email or '').strip().lower() or f"__noemail__{name}"
+        ipd_merged[key][1] = cnt
+        if not ipd_merged[key][2]:
+            ipd_merged[key][2] = name
+
+    gynae_merged = defaultdict(lambda: [0, 0, ''])
+    for name, cnt, email in gynae_new:
+        key = (email or '').strip().lower() or f"__noemail__{name}"
+        gynae_merged[key][0] = cnt
+        gynae_merged[key][2] = name
+    for name, cnt, email in gynae_fu:
+        key = (email or '').strip().lower() or f"__noemail__{name}"
+        gynae_merged[key][1] = cnt
+        if not gynae_merged[key][2]:
+            gynae_merged[key][2] = name
+
+    combined = []
+    for key, (new, fu, name) in ipd_merged.items():
+        email = '' if key.startswith('__noemail__') else key
+        combined.append((name, email, 'IPD', new, fu))
+    for key, (new, fu, name) in gynae_merged.items():
+        email = '' if key.startswith('__noemail__') else key
+        combined.append((name, email, 'Obstetrics & Gynaecology', new, fu))
+
+    return combined, list(unassigned_ipd) + list(unassigned_gynae)
+
+
+def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_dept_map):
+    """Builds 'IPD Assigned' + 'Unassigned Cases' sheets — same format as
+    generate_analytics(1).py output (pending_cases_analytics.xlsx)."""
+    from collections import defaultdict
+    from itertools import groupby
+
+    # generate_analytics(1).py exact styling
+    g_header_font = Font(bold=True, color="FFFFFF", size=11)
+    g_header_fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+    g_total_font  = Font(bold=True, size=11)
+    g_total_fill  = PatternFill(start_color="D6E4F0", end_color="D6E4F0", fill_type="solid")
+    g_dept_fill   = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    g_dept_font   = Font(bold=True, size=11)
+    g_title_font  = Font(bold=True, size=14, color="FFFFFF")
+    g_title_fill  = PatternFill(start_color="1F3864", end_color="1F3864", fill_type="solid")
+    thin = Side(style='thin')
+    g_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    def g_style_header(ws, row, cols):
+        for col in range(1, cols + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.font = g_header_font
+            cell.fill = g_header_fill
+            cell.alignment = Alignment(horizontal='center')
+            cell.border = g_border
+
+    def g_style_cell(ws, row, cols):
+        for col in range(1, cols + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.border = g_border
+            if col > 1:
+                cell.alignment = Alignment(horizontal='center')
+
+    def g_add_total_row(ws, row, cols, values):
+        for col in range(1, cols + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.value = values[col - 1]
+            cell.font = g_total_font
+            cell.fill = g_total_fill
+            cell.border = g_border
+            if col > 1:
+                cell.alignment = Alignment(horizontal='center')
+
+    def g_add_dept_total_row(ws, row, cols, values):
+        for col in range(1, cols + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.value = values[col - 1]
+            cell.font = g_dept_font
+            cell.fill = g_dept_fill
+            cell.border = g_border
+            if col > 1:
+                cell.alignment = Alignment(horizontal='center')
+
+    def g_auto_width(ws, cols):
+        for col in range(1, cols + 1):
+            max_len = 0
+            for row in ws.iter_rows(min_col=col, max_col=col, values_only=False):
+                for cell in row:
+                    if cell.value:
+                        max_len = max(max_len, len(str(cell.value)))
+            ws.column_dimensions[get_column_letter(col)].width = max_len + 3
+
+    # ── Sheet 1: IPD Assigned ──────────────────────────────────────────────────
+    ws = wb.create_sheet("IPD Assigned")
+
+    title_cell = ws.cell(row=1, column=1, value="PA-wise Pending Opportunities Count")
+    title_cell.font = g_title_font
+    title_cell.fill = g_title_fill
+    title_cell.alignment = Alignment(horizontal='center', vertical='center')
+    ws.merge_cells(start_row=1, end_row=1, start_column=1, end_column=5)
+    ws.row_dimensions[1].height = 28
+
+    headers = ["PA Name", "Email", "New Cases", "Follow-up Pending", "Total Pending"]
+    for c, h in enumerate(headers, 1):
+        ws.cell(row=2, column=c, value=h)
+    g_style_header(ws, 2, 5)
+
+    # Resolve dept per row (IPD gets dept from mapping, Gynaec fixed)
+    resolved = []
+    for name, email, fallback_dept, new, fu in combined_rows:
+        em = (email or '').strip().lower()
+        dept = pa_dept_map.get(em, '') if fallback_dept == 'IPD' else fallback_dept
+        if not (dept or '').strip():
+            continue
+        resolved.append((name, email, dept, new, fu))
+
+    dept_totals = defaultdict(int)
+    for _n, _em, d, nw, fu in resolved:
+        dept_totals[d] += nw + fu
+    resolved.sort(key=lambda x: (-dept_totals[x[2]], x[2].upper(), -(x[3] + x[4])))
+
+    row = 3
+    t_new = t_fu = 0
+    for dept_name, dept_rows in groupby(resolved, key=lambda x: x[2]):
+        dept_rows = list(dept_rows)
+        d_new = sum(r[3] for r in dept_rows)
+        d_fu  = sum(r[4] for r in dept_rows)
+        g_add_dept_total_row(ws, row, 5, [
+            f"{dept_name} — TOTAL", "", d_new, d_fu, d_new + d_fu
+        ])
+        row += 1
+        for name, email, _d, new, fu in dept_rows:
+            ws.cell(row=row, column=1, value=name)
+            ws.cell(row=row, column=2, value=email)
+            ws.cell(row=row, column=3, value=new)
+            ws.cell(row=row, column=4, value=fu)
+            ws.cell(row=row, column=5, value=new + fu)
+            g_style_cell(ws, row, 5)
+            row += 1
+        t_new += d_new
+        t_fu  += d_fu
+
+    g_add_total_row(ws, row, 5, ["TOTAL", "", t_new, t_fu, t_new + t_fu])
+    g_auto_width(ws, 5)
+
+    # ── Sheet 2: Unassigned Cases ──────────────────────────────────────────────
+    ws2 = wb.create_sheet("Unassigned Cases")
+    headers2 = ["Workflow", "Department", "Doctor", "New Cases", "Follow-up Pending", "Total"]
+    for c, h in enumerate(headers2, 1):
+        ws2.cell(row=1, column=c, value=h)
+    g_style_header(ws2, 1, 6)
+
+    row = 2
+    for workflow, dept, doctor, new_cnt, fu_cnt in unassigned_rows:
+        ws2.cell(row=row, column=1, value=workflow)
+        ws2.cell(row=row, column=2, value=dept or "Unknown")
+        ws2.cell(row=row, column=3, value=doctor or "Unknown")
+        ws2.cell(row=row, column=4, value=new_cnt)
+        ws2.cell(row=row, column=5, value=fu_cnt)
+        ws2.cell(row=row, column=6, value=new_cnt + fu_cnt)
+        g_style_cell(ws2, row, 6)
+        row += 1
+
+    g_add_total_row(ws2, row, 6, [
+        "TOTAL", "", "",
+        sum(r[3] for r in unassigned_rows),
+        sum(r[4] for r in unassigned_rows),
+        sum(r[3] + r[4] for r in unassigned_rows),
+    ])
+    g_auto_width(ws2, 6)
 
 
 # ---------------------------------------------------------------------------
@@ -966,6 +1759,265 @@ def build_engagement_raw_sheet(wb, df, start_date, end_date):
     ws.freeze_panes = 'A3'
 
 
+# ---------------------------------------------------------------------------
+# Sheet — IPD Advisory (per-doctor OPD vs IPD-advised)
+# Logic ported from ipd_advisory_report.py:
+#   - Visits filtered to prescription source ∈ (csv_import, excel_import).
+#   - A patient counts as "IPD advised" if any visits_actions row exists with
+#     task_types.task_type_code='ip_admission' OR va.workflow_type='ipd'.
+#   - Each IPD patient is credited to ONE department:
+#       * non-clearance dept (earliest visit) wins;
+#       * else earliest clearance-dept visit (CARDIOLOGY / NEUROLOGY).
+#   - Doctor names + departments are normalised to merge case/spacing variants.
+# ---------------------------------------------------------------------------
+
+ADVISORY_PRESCRIPTION_SOURCES = ('csv_import', 'excel_import')
+ADVISORY_CLEARANCE_DEPARTMENTS = ['CARDIOLOGY', 'NEUROLOGY']
+
+
+def _adv_norm_key(name):
+    return re.sub(r'[^a-z0-9]', '', name.lower())
+
+
+def _adv_norm_dept(dept):
+    return re.sub(r'\s+', ' ', dept).strip().upper()
+
+
+def _adv_canonical_name(names):
+    cleaned = [re.sub(r'\s+', ' ', n).strip() for n in names]
+    base = min(cleaned, key=lambda n: sum(1 for c in n if c.isupper()))
+    out = []
+    for w in base.split():
+        out.append(w.capitalize() if len(w) > 1 else w.upper())
+    return ' '.join(out)
+
+
+def _adv_normalise_rows(rows):
+    from collections import defaultdict
+    name_variants = defaultdict(list)
+    for r in rows:
+        dept = _adv_norm_dept(r['department'] or 'UNKNOWN')
+        doc  = (r['doctor_name'] or 'UNKNOWN').strip()
+        key  = (dept, _adv_norm_key(doc))
+        if doc not in name_variants[key]:
+            name_variants[key].append(doc)
+    canonical = {k: _adv_canonical_name(v) for k, v in name_variants.items()}
+    out = []
+    for r in rows:
+        dept = _adv_norm_dept(r['department'] or 'UNKNOWN')
+        doc  = (r['doctor_name'] or 'UNKNOWN').strip()
+        key  = (dept, _adv_norm_key(doc))
+        nr = dict(r)
+        nr['department']  = dept
+        nr['doctor_name'] = canonical[key]
+        out.append(nr)
+    return out
+
+
+def fetch_advisory_visits(start_date, end_date):
+    """All qualifying visits (csv/excel prescription source) in date range."""
+    sql = """
+        SELECT
+            pv.id          AS visit_id,
+            pv.patient_id,
+            pv.doctor_name,
+            pv.department,
+            pv.visit_date
+        FROM patient_visits pv
+        JOIN prescriptions p ON pv.prescription_id = p.id
+        WHERE DATE(pv.visit_date) BETWEEN %s AND %s
+          AND p.extraction_method IN %s
+    """
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, (start_date, end_date, ADVISORY_PRESCRIPTION_SOURCES))
+            return cur.fetchall()
+
+
+def fetch_advisory_ipd_actions(start_date, end_date):
+    """All IPD-qualifying actions (task_type_code='ip_admission' OR workflow_type='ipd')
+    for qualifying visits in the date range. One row per (patient, dept, visit_date)."""
+    sql = """
+        SELECT DISTINCT
+            va.patient_id,
+            pv.department,
+            pv.visit_date
+        FROM visits_actions va
+        JOIN patient_visits pv  ON va.visit_id  = pv.id
+        JOIN prescriptions  p   ON pv.prescription_id = p.id
+        LEFT JOIN task_types tt ON va.task_type_id = tt.id
+        WHERE DATE(pv.visit_date) BETWEEN %s AND %s
+          AND p.extraction_method IN %s
+          AND (
+                tt.task_type_code = 'ip_admission'
+                OR va.workflow_type = 'ipd'
+              )
+    """
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, (start_date, end_date, ADVISORY_PRESCRIPTION_SOURCES))
+            return cur.fetchall()
+
+
+def _adv_assign_ipd_departments(ipd_rows):
+    """patient_id -> single attributed department. Non-clearance dept wins
+    (earliest visit); else earliest clearance-dept visit."""
+    from collections import defaultdict
+    patient_depts = defaultdict(list)
+    for r in ipd_rows:
+        patient_depts[str(r['patient_id'])].append((r['visit_date'], r['department']))
+    clearance = {_adv_norm_dept(d) for d in ADVISORY_CLEARANCE_DEPARTMENTS}
+    assigned = {}
+    for pid, entries in patient_depts.items():
+        entries.sort(key=lambda x: x[0])
+        non_clr = [(vd, d) for vd, d in entries if _adv_norm_dept(d or '') not in clearance]
+        assigned[pid] = non_clr[0][1] if non_clr else entries[0][1]
+    return assigned
+
+
+def _adv_build_report(visits, ipd_assignment):
+    """Returns (dept_rows, total).
+    dept_rows: dept -> doctor -> {opd, ipd, patients(set)}.
+    total:     {opd, unique_opd, ipd}."""
+    from collections import defaultdict
+    dept_rows = defaultdict(lambda: defaultdict(lambda: {'opd': 0, 'ipd': 0, 'patients': set()}))
+    all_pts     = set()
+    all_ipd_pts = set()
+
+    for v in visits:
+        dept = v['department'] or 'UNKNOWN'
+        doc  = v['doctor_name'] or 'UNKNOWN'
+        pid  = str(v['patient_id'])
+        dept_rows[dept][doc]['opd'] += 1
+        dept_rows[dept][doc]['patients'].add(pid)
+        all_pts.add(pid)
+
+    # IPD patients credited to their assigned dept
+    dept_ipd_pts = defaultdict(set)
+    for pid, dept in ipd_assignment.items():
+        dept = dept or 'UNKNOWN'
+        dept_ipd_pts[dept].add(pid)
+        all_ipd_pts.add(pid)
+
+    # Distribute IPD patients to every doctor they saw within the assigned dept
+    visit_map = defaultdict(lambda: defaultdict(set))   # dept -> patient -> {doctors}
+    for v in visits:
+        dept = v['department'] or 'UNKNOWN'
+        doc  = v['doctor_name'] or 'UNKNOWN'
+        visit_map[dept][str(v['patient_id'])].add(doc)
+    for dept, patients in dept_ipd_pts.items():
+        for pid in patients:
+            for doc in visit_map[dept].get(pid, set()):
+                dept_rows[dept][doc]['ipd'] += 1
+
+    total_opd = sum(dept_rows[d][doc]['opd'] for d in dept_rows for doc in dept_rows[d])
+    total = {'opd': total_opd, 'unique_opd': len(all_pts), 'ipd': len(all_ipd_pts)}
+    return dict(dept_rows), total
+
+
+def _adv_pct(ipd, opd):
+    if not opd:
+        return 0.0
+    return round(ipd / opd * 100, 1)
+
+
+def build_ipd_advisory_sheet(wb, dept_rows, total, start_date, end_date):
+    """Sheet: per (department, doctor) Total OPD vs Total IPD Advised + %."""
+    ws = wb.create_sheet("IPD Advisory")
+
+    headers = ['Doctor / Department', 'Total OPD', 'Total IPD Advised', 'IP Advised %']
+    n_cols = len(headers)
+    last_col = get_column_letter(n_cols)
+
+    # Title
+    ws.merge_cells(f'A1:{last_col}1')
+    ws['A1'] = (f"IPD Advisory Report — Doctor / Department wise OPD vs IPD  "
+                f"({_date_range_label(start_date, end_date)})")
+    style(ws['A1'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center', size=13)
+    ws.row_dimensions[1].height = 32
+
+    # Sub-header (data sources + clearance-dept note)
+    ws.merge_cells(f'A2:{last_col}2')
+    ws['A2'] = (f"Source: CSV Import & Excel Import   |   "
+                f"Clearance Depts (excluded from primary IPD credit): "
+                f"{', '.join(ADVISORY_CLEARANCE_DEPARTMENTS)}")
+    style(ws['A2'], bg=COLORS['light_blue'], fc=COLORS['black'], bold=False, ah='center', size=10)
+    ws.row_dimensions[2].height = 22
+
+    # Column headers
+    for ci, h in enumerate(headers, 1):
+        style(ws.cell(row=3, column=ci, value=h),
+              bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
+    ws.row_dimensions[3].height = 30
+
+    widths = [42, 22, 22, 16]
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    if not dept_rows:
+        ws.merge_cells(f'A4:{last_col}4')
+        style(ws.cell(row=4, column=1,
+                      value="No qualifying OPD visits found for the selected date range."),
+              bg=COLORS['peach'], bold=True, ah='center')
+        ws.freeze_panes = 'A4'
+        return
+
+    row = 4
+    for dept in sorted(dept_rows.keys()):
+        doctors = dept_rows[dept]
+        d_opd  = sum(d['opd'] for d in doctors.values())
+        d_uniq = len(set().union(*[d['patients'] for d in doctors.values()]))
+        d_ipd  = sum(d['ipd'] for d in doctors.values())
+        d_pct  = _adv_pct(d_ipd, d_opd)
+
+        # Department band
+        dept_vals = [
+            f"DEPARTMENT: {dept}",
+            f"{d_opd}  (Unique: {d_uniq})",
+            d_ipd,
+            f"{d_pct}%",
+        ]
+        for ci, val in enumerate(dept_vals, 1):
+            style(ws.cell(row=row, column=ci, value=val),
+                  bg=COLORS['dept_band'], fc=COLORS['white'], bold=True, ah='center', size=12)
+        ws.row_dimensions[row].height = 24
+        row += 1
+
+        # Doctor rows
+        for i, (doctor, stats) in enumerate(sorted(doctors.items())):
+            bg = COLORS['row_alt'] if i % 2 == 0 else COLORS['white']
+            pct = _adv_pct(stats['ipd'], stats['opd'])
+
+            style(ws.cell(row=row, column=1, value=doctor), bg=bg, ah='center')
+            style(ws.cell(row=row, column=2, value=stats['opd']), bg=bg, ah='center')
+            style(ws.cell(row=row, column=3, value=stats['ipd']), bg=bg, ah='center')
+
+            if pct >= 20:
+                style(ws.cell(row=row, column=4, value=f"{pct}%"),
+                      bg=COLORS['light_green'], fc=COLORS['dark_green'], bold=True, ah='center')
+            elif pct >= 10:
+                style(ws.cell(row=row, column=4, value=f"{pct}%"),
+                      bg=COLORS['peach'], fc=COLORS['black'], bold=True, ah='center')
+            else:
+                style(ws.cell(row=row, column=4, value=f"{pct}%"), bg=bg, ah='center')
+            row += 1
+
+    # Grand total
+    total_pct = _adv_pct(total['ipd'], total['unique_opd'])
+    total_vals = [
+        "TOTAL",
+        f"{total['opd']}  (Unique: {total['unique_opd']})",
+        total['ipd'],
+        f"{total_pct}%",
+    ]
+    for ci, val in enumerate(total_vals, 1):
+        style(ws.cell(row=row, column=ci, value=val),
+              bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
+    ws.row_dimensions[row].height = 26
+
+    ws.freeze_panes = 'A4'
+
+
 def generate_report(start_date, end_date):
     print(f"Fetching Not Interested data from {start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')}...")
     ni_df = fetch_ni_data(start_date, end_date)
@@ -993,9 +2045,39 @@ def generate_report(start_date, end_date):
     excluded_pts = excluded_df['client_uhid'].nunique() if not excluded_df.empty else 0
     print(f"  Excluded rows: {len(excluded_df)} / {excluded_pts} unique patients")
 
+    print("Loading PA → Doctor mapping...")
+    pa_doctor_map, pa_dept_map = load_pa_mapping()
+    print(f"  Loaded {len(pa_doctor_map)} PA mappings.")
+
+    print("Fetching PA-wise pending opportunities (IPD + Gynaec)...")
+    combined_rows, unassigned_rows = fetch_pa_pending_opportunities(end_date)
+    print(f"  PA rows: {len(combined_rows)}  Unassigned rows: {len(unassigned_rows)}")
+
+    # Advisory uses the prior day's prescriptions (T-1) — gives prescriptions
+    # a full day to be ingested before they show up here.
+    adv_start = start_date - timedelta(days=1)
+    adv_end   = end_date   - timedelta(days=1)
+    print(f"Fetching IPD advisory data (visits + IPD-qualifying actions) "
+          f"for {adv_start.strftime('%d-%m-%Y')} to {adv_end.strftime('%d-%m-%Y')}...")
+    try:
+        adv_visits   = fetch_advisory_visits(adv_start, adv_end)
+        adv_ipd_rows = fetch_advisory_ipd_actions(adv_start, adv_end)
+        print(f"  Visits: {len(adv_visits)}  IPD actions: {len(adv_ipd_rows)}")
+        adv_visits   = _adv_normalise_rows(adv_visits)
+        adv_ipd_rows = [dict(r, department=_adv_norm_dept(r['department'] or 'UNKNOWN'))
+                        for r in adv_ipd_rows]
+        adv_assignment       = _adv_assign_ipd_departments(adv_ipd_rows)
+        adv_dept_rows, adv_total = _adv_build_report(adv_visits, adv_assignment)
+    except Exception as e:
+        print(f"  Warning: advisory data fetch failed: {e}")
+        adv_dept_rows, adv_total = {}, {'opd': 0, 'unique_opd': 0, 'ipd': 0}
+
     wb = Workbook()
     build_report_sheet(wb, ni_df, start_date, end_date)
-    build_ip_admission_analytics_sheet(wb, ipd_df, start_date, end_date, pending_df=pending_df)
+    build_ip_admission_analytics_sheet(wb, ipd_df, start_date, end_date,
+                                       pending_df=pending_df, pa_doctor_map=pa_doctor_map)
+    build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_dept_map)
+    build_ipd_advisory_sheet(wb, adv_dept_rows, adv_total, adv_start, adv_end)
     build_engagement_raw_sheet(wb, raw_df, start_date, end_date)
     build_excluded_patients_sheet(wb, excluded_df, start_date, end_date)
 
@@ -1008,6 +2090,33 @@ def generate_report(start_date, end_date):
     filename = f"reports/Continental_NI_Report_{date_tag}_{timestamp}.xlsx"
     wb.save(filename)
     print(f"Report saved: {filename}")
+
+    # Export PNG screenshots of the key tables.
+    # NI + Agent Engagement use the generic renderer (honors xlsx merges, center-aligned).
+    # IPD Assigned uses the dedicated renderer that mirrors generate_analytics.py 1:1.
+    generic_sheets = [
+        ("Not Interested Patients",    "NI_Patients"),
+        ("Agent Engagement Analytics", "Agent_Engagement"),
+        ("IPD Advisory",               "IPD_Advisory"),
+    ]
+    for sheet_name, tag in generic_sheets:
+        if sheet_name not in wb.sheetnames:
+            continue
+        png_path = filename.replace('.xlsx', f'_{tag}.png')
+        try:
+            export_sheet_as_png(wb[sheet_name], png_path)
+            print(f"  Screenshot saved: {png_path}")
+        except Exception as e:
+            print(f"  Warning: PNG export failed for '{sheet_name}': {e}")
+
+    if "IPD Assigned" in wb.sheetnames:
+        png_path = filename.replace('.xlsx', '_IPD_Assigned.png')
+        try:
+            export_ipd_assigned_png(wb["IPD Assigned"], png_path)
+            print(f"  Screenshot saved: {png_path}")
+        except Exception as e:
+            print(f"  Warning: PNG export failed for 'IPD Assigned': {e}")
+
     return filename
 
 

@@ -367,10 +367,12 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
                 'lab_test',
                 'follow_up',
                 'referral',
-                'medication'
+                'medication',
+                'procedure',
+                'vaccination'
             )
             AND va.workflow_status <> 'not_advised'
-            
+
             -- Filter using IST date range converted to UTC
             AND pv.visit_date >= (
                 TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
@@ -414,7 +416,9 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
                 'lab_test',
                 'follow_up',
                 'referral',
-                'medication'
+                'medication',
+                'procedure',
+                'vaccination'
             )
             ORDER BY
                 b.visit_id,
@@ -422,7 +426,7 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
                 b.priority,
                 b.created_at DESC
         ),
-        
+
         -- Combined tasks after distinct (includes active + inactive patients)
         all_tasks_with_patient AS (
             SELECT
@@ -524,7 +528,9 @@ def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
                 'lab_test',
                 'follow_up',
                 'referral',
-                'medication'
+                'medication',
+                'procedure',
+                'vaccination'
             )
             AND va.workflow_status <> 'not_advised'
             AND pv.visit_date >= (
@@ -565,7 +571,9 @@ def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
                 'lab_test',
                 'follow_up',
                 'referral',
-                'medication'
+                'medication',
+                'procedure',
+                'vaccination'
             )
             ORDER BY
                 b.visit_id,
@@ -1404,7 +1412,9 @@ def create_opportunities_sheet(wb, df, end_date, total_prescriptions):
         'lab_test': 'Lab tests',
         'follow_up': 'OPD Follow up',
         'referral': 'Referral',
-        'medication': 'Medication'
+        'medication': 'Medication',
+        'procedure': 'Procedure',
+        'vaccination': 'Vaccination'
     }
     
     # Data rows
