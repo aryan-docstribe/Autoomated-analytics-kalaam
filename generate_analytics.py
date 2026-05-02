@@ -1,3 +1,4 @@
+import os
 import textwrap
 import psycopg2
 import openpyxl
@@ -60,6 +61,8 @@ cur.execute("""
     WHERE w.workflow_code = 'ipd'
       AND p.workflow_status = 'new'
       AND p.workflow_secondary_status != 'couldnt_reach'
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
       AND p.agent_id IS NOT NULL
       AND p.is_active = TRUE
     GROUP BY u.first_name, u.last_name, u.email
@@ -78,8 +81,10 @@ cur.execute("""
       AND (
           (p.workflow_status NOT IN ('new', 'not_interested', 'visited'))
           OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-              AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+              AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry'))
       )
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
       AND p.follow_up_date <= CURRENT_DATE
       AND p.agent_id IS NOT NULL
       AND p.is_active = TRUE
@@ -99,6 +104,8 @@ cur.execute("""
     WHERE w.workflow_code = 'gynae_workflow'
       AND p.workflow_status = 'new'
       AND p.workflow_secondary_status != 'couldnt_reach'
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
       AND p.agent_id IS NOT NULL
       AND p.is_active = TRUE
     GROUP BY u.first_name, u.last_name, u.email
@@ -118,8 +125,10 @@ cur.execute("""
       AND (
           (p.workflow_status NOT IN ('new', 'not_interested', 'visited'))
           OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-              AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+              AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry'))
       )
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
       AND p.follow_up_date <= CURRENT_DATE
       AND p.agent_id IS NOT NULL
       AND p.is_active = TRUE
@@ -153,66 +162,140 @@ for name, cnt, email in gynae_followup:
     if not gynae_merged[key][2]:
         gynae_merged[key][2] = name
 
-# UNASSIGNED: IPD
+# QUERY: Unassigned raw cases — IPD + Gynaec pending (agent_id IS NULL)
 cur.execute("""
     SELECT
-        'IPD' AS workflow,
-        p.last_visit->>'department' AS department,
-        p.last_visit->>'doctor_name' AS doctor,
-        SUM(CASE WHEN p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach' THEN 1 ELSE 0 END) AS new_pending,
-        SUM(CASE WHEN (
-                p.workflow_status NOT IN ('new', 'not_interested', 'visited')
-                OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-                    AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
-            ) AND p.follow_up_date <= CURRENT_DATE THEN 1 ELSE 0 END) AS followup_pending
+        'IPD'                                   AS workflow_name,
+        p.client_uhid,
+        p.id::text                              AS patient_id,
+        p.last_visit->>'doctor_name'            AS doctor_name,
+        p.last_visit->>'department'             AS department,
+        p.workflow_status,
+        p.workflow_sub_status,
+        p.workflow_secondary_sub_status,
+        p.follow_up_date
     FROM patients p
     JOIN workflows w ON p.workflow_id = w.id
     WHERE w.workflow_code = 'ipd'
-      AND p.agent_id IS NULL
       AND p.is_active = TRUE
-    GROUP BY p.last_visit->>'department', p.last_visit->>'doctor_name'
-    HAVING SUM(CASE WHEN p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach' THEN 1 ELSE 0 END) > 0
-        OR SUM(CASE WHEN (
-                p.workflow_status NOT IN ('new', 'not_interested', 'visited')
-                OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-                    AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
-            ) AND p.follow_up_date <= CURRENT_DATE THEN 1 ELSE 0 END) > 0
-    ORDER BY 4 DESC, 5 DESC;
-""")
-unassigned_ipd = cur.fetchall()
+      AND p.agent_id IS NULL
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
+      AND (
+          (p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach')
+          OR (
+              (p.workflow_status NOT IN ('new', 'not_interested', 'visited')
+               OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                   AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry')))
+              AND p.follow_up_date <= CURRENT_DATE
+          )
+      )
 
-# UNASSIGNED: Gynaec + ip_admission
-cur.execute("""
-    SELECT
-        'Gynaec' AS workflow,
-        p.last_visit->>'department' AS department,
-        p.last_visit->>'doctor_name' AS doctor,
-        SUM(CASE WHEN p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach' THEN 1 ELSE 0 END) AS new_pending,
-        SUM(CASE WHEN (
-                p.workflow_status NOT IN ('new', 'not_interested', 'visited')
-                OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-                    AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
-            ) AND p.follow_up_date <= CURRENT_DATE THEN 1 ELSE 0 END) AS followup_pending
+    UNION
+
+    SELECT DISTINCT ON (p.id)
+        'Gynaec'                                AS workflow_name,
+        p.client_uhid,
+        p.id::text,
+        p.last_visit->>'doctor_name',
+        p.last_visit->>'department',
+        p.workflow_status,
+        p.workflow_sub_status,
+        p.workflow_secondary_sub_status,
+        p.follow_up_date
     FROM patients p
     JOIN workflows w ON p.workflow_id = w.id
     JOIN visits_actions va ON va.patient_id = p.id AND va.action_type = 'ip_admission'
     WHERE w.workflow_code = 'gynae_workflow'
-      AND p.agent_id IS NULL
       AND p.is_active = TRUE
-    GROUP BY p.last_visit->>'department', p.last_visit->>'doctor_name'
-    HAVING SUM(CASE WHEN p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach' THEN 1 ELSE 0 END) > 0
-        OR SUM(CASE WHEN (
-                p.workflow_status NOT IN ('new', 'not_interested', 'visited')
-                OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-                    AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
-            ) AND p.follow_up_date <= CURRENT_DATE THEN 1 ELSE 0 END) > 0
-    ORDER BY 4 DESC, 5 DESC;
-""")
-unassigned_gynae = cur.fetchall()
+      AND p.agent_id IS NULL
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
+      AND (
+          (p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach')
+          OR (
+              (p.workflow_status NOT IN ('new', 'not_interested', 'visited')
+               OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                   AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry')))
+              AND p.follow_up_date <= CURRENT_DATE
+          )
+      )
 
-unassigned_all = unassigned_ipd + unassigned_gynae
-print(f"\nUnassigned IPD rows: {len(unassigned_ipd)}")
-print(f"Unassigned Gynaec rows: {len(unassigned_gynae)}")
+    ORDER BY client_uhid;
+""")
+unassigned_raw = cur.fetchall()
+print(f"\nUnassigned raw cases: {len(unassigned_raw)}")
+
+# QUERY 5: Raw cases — IPD + Gynaec pending (same logic as queries 1-4, dept-mapped agents only)
+mapped_emails = list(email_dept_map.keys())
+cur.execute("""
+    SELECT
+        'IPD'                                   AS workflow_name,
+        p.client_uhid,
+        p.id::text                              AS patient_id,
+        u.first_name || ' ' || u.last_name      AS agent_name,
+        p.last_visit->>'doctor_name'            AS doctor_name,
+        p.last_visit->>'department'             AS department,
+        p.workflow_status,
+        p.workflow_sub_status,
+        p.workflow_secondary_sub_status,
+        p.follow_up_date
+    FROM patients p
+    JOIN workflows w ON p.workflow_id = w.id
+    LEFT JOIN users u ON p.agent_id = u.id
+    WHERE w.workflow_code = 'ipd'
+      AND p.is_active = TRUE
+      AND p.agent_id IS NOT NULL
+      AND u.email = ANY(%s)
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
+      AND (
+          (p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach')
+          OR (
+              (p.workflow_status NOT IN ('new', 'not_interested', 'visited')
+               OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                   AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry')))
+              AND p.follow_up_date <= CURRENT_DATE
+          )
+      )
+
+    UNION
+
+    SELECT DISTINCT ON (p.id)
+        'Gynaec'                                AS workflow_name,
+        p.client_uhid,
+        p.id::text,
+        u.first_name || ' ' || u.last_name,
+        p.last_visit->>'doctor_name',
+        p.last_visit->>'department',
+        p.workflow_status,
+        p.workflow_sub_status,
+        p.workflow_secondary_sub_status,
+        p.follow_up_date
+    FROM patients p
+    JOIN workflows w ON p.workflow_id = w.id
+    JOIN visits_actions va ON va.patient_id = p.id AND va.action_type = 'ip_admission'
+    LEFT JOIN users u ON p.agent_id = u.id
+    WHERE w.workflow_code = 'gynae_workflow'
+      AND p.is_active = TRUE
+      AND p.agent_id IS NOT NULL
+      AND u.email = ANY(%s)
+      AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+      AND p.workflow_status != 'not_advised'
+      AND (
+          (p.workflow_status = 'new' AND p.workflow_secondary_status != 'couldnt_reach')
+          OR (
+              (p.workflow_status NOT IN ('new', 'not_interested', 'visited')
+               OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
+                   AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry')))
+              AND p.follow_up_date <= CURRENT_DATE
+          )
+      )
+
+    ORDER BY client_uhid;
+""", (mapped_emails, mapped_emails))
+raw_cases = cur.fetchall()
+print(f"Raw cases: {len(raw_cases)}")
 
 cur.close()
 conn.close()
@@ -353,36 +436,44 @@ for dept_name, dept_rows in groupby(combined_rows, key=lambda x: x[2]):
 add_total_row(ws1, row, 5, ["TOTAL", "", t_new, t_fu, t_new + t_fu])
 auto_width(ws1, 5)
 
-# ---- Sheet 2: Unassigned Cases ----
+# ---- Sheet 2: Unassigned Cases (raw) ----
 ws3 = wb.create_sheet("Unassigned Cases")
-headers3 = ["Workflow", "Department", "Doctor", "New Cases", "Follow-up Pending", "Total"]
-for c, h in enumerate(headers3, 1):
+unassigned_headers = ["Workflow", "Client UHID", "Patient ID", "Doctor Name", "Department",
+                      "Workflow Status", "Workflow Sub Status", "Workflow Secondary Sub Status", "Follow Up Date"]
+for c, h in enumerate(unassigned_headers, 1):
     ws3.cell(row=1, column=c, value=h)
-style_header(ws3, 1, 6)
+style_header(ws3, 1, len(unassigned_headers))
 
-row = 2
-for r in unassigned_all:
-    workflow, dept, doctor, new_cnt, fu_cnt = r
-    ws3.cell(row=row, column=1, value=workflow)
-    ws3.cell(row=row, column=2, value=dept or "Unknown")
-    ws3.cell(row=row, column=3, value=doctor or "Unknown")
-    ws3.cell(row=row, column=4, value=new_cnt)
-    ws3.cell(row=row, column=5, value=fu_cnt)
-    ws3.cell(row=row, column=6, value=new_cnt + fu_cnt)
-    style_cell(ws3, row, 6)
-    row += 1
+for r_idx, row_data in enumerate(unassigned_raw, 2):
+    for c_idx, val in enumerate(row_data, 1):
+        cell = ws3.cell(row=r_idx, column=c_idx)
+        cell.value = str(val) if val is not None else ""
+        cell.border = thin_border
+        if c_idx > 1:
+            cell.alignment = Alignment(horizontal='center')
 
-add_total_row(ws3, row, 6, [
-    "TOTAL", "", "",
-    sum(r[3] for r in unassigned_all),
-    sum(r[4] for r in unassigned_all),
-    sum(r[3] + r[4] for r in unassigned_all)
-])
-auto_width(ws3, 6)
+auto_width(ws3, len(unassigned_headers))
 
-import os
-outpath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports", "pending_cases_analytics.xlsx")
-os.makedirs(os.path.dirname(outpath), exist_ok=True)
+# ---- Sheet 3: Raw Cases ----
+ws_raw = wb.create_sheet("Raw Cases")
+raw_headers = ["Workflow", "Client UHID", "Patient ID", "Agent Name", "Doctor Name", "Department",
+               "Workflow Status", "Workflow Sub Status", "Workflow Secondary Sub Status", "Follow Up Date"]
+for c, h in enumerate(raw_headers, 1):
+    ws_raw.cell(row=1, column=c, value=h)
+style_header(ws_raw, 1, len(raw_headers))
+
+for r_idx, row_data in enumerate(raw_cases, 2):
+    for c_idx, val in enumerate(row_data, 1):
+        cell = ws_raw.cell(row=r_idx, column=c_idx)
+        cell.value = str(val) if val is not None else ""
+        cell.border = thin_border
+        if c_idx > 1:
+            cell.alignment = Alignment(horizontal='center')
+
+auto_width(ws_raw, len(raw_headers))
+
+script_dir = os.path.dirname(os.path.abspath(__file__))
+outpath = os.path.join(script_dir, "pending_cases_analytics.xlsx")
 wb.save(outpath)
 print(f"\nSaved to: {outpath}")
 

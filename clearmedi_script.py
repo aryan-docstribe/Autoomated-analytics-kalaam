@@ -370,6 +370,9 @@ def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row
         cell = ws.cell(row=subheader_row, column=start_col + col_idx)
         # Clean up the column name (remove \n prefix for display)
         display_name = col_name.replace('\n', '')
+        # Rename Gwalior -> CPMH for display
+        if display_name == 'Gwalior':
+            display_name = 'CPMH'
         cell.value = display_name
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.font = Font(bold=True)
@@ -418,6 +421,16 @@ def create_report_clearmedi(uri, today, config_path=None, config_dict=None, outp
     date_min = datetime.combine(today.replace(day=1), datetime.min.time())
     date_max = datetime.combine(today, datetime.max.time())
 
+    # All-time distinct centers per journey, so 0-value centers still appear in the report
+    all_camp_centers = sorted({
+        str(c).strip() for c in col.distinct("center", {"journey": "camp"})
+        if c and str(c).strip()
+    })
+    all_ip_centers = sorted({
+        str(c).strip() for c in col.distinct("center", {"journey": "ip"})
+        if c and str(c).strip()
+    })
+
     data = []
     for call in col.find({'updated_at': {'$gte': date_min, '$lte': date_max}}):
         data.append({
@@ -449,8 +462,23 @@ def create_report_clearmedi(uri, today, config_path=None, config_dict=None, outp
         cfg = {}
 
     derived_cfg = derive_units_from_data(df)
-    camp_units = cfg.get("camp_units") or derived_cfg["camp_units"]
-    ip_units = cfg.get("ip_units") or derived_cfg["ip_units"]
+
+    def _union_preserve_order(primary, secondary):
+        seen, out = set(), []
+        for x in list(primary or []) + list(secondary or []):
+            if x and x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
+
+    camp_units = _union_preserve_order(
+        _union_preserve_order(cfg.get("camp_units"), derived_cfg["camp_units"]),
+        all_camp_centers,
+    )
+    ip_units = _union_preserve_order(
+        _union_preserve_order(cfg.get("ip_units"), derived_cfg["ip_units"]),
+        all_ip_centers,
+    )
 
     # Split journeys
     df_camp = df[df['Journey'] == 'camp'].copy()

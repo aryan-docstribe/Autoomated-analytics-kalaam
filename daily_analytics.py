@@ -138,29 +138,46 @@ def apply_cell_style(cell, bg_color=None, font_color='000000', bold=False, align
 # ============================================================================
 
 def fetch_daily_prescription_count(start_date, end_date, center_name=None):
-    """Fetch daily prescription counts for the date range"""
+    """Fetch daily prescription counts grouped by IST date.
+
+    p.created_at is a timestamptz, so a single ``AT TIME ZONE 'Asia/Kolkata'``
+    converts the UTC moment to a naive IST timestamp before ::date — this
+    keeps early-morning IST uploads on the right calendar day instead of
+    leaking into the previous UTC day.
+    """
     conn = None
     try:
         conn = get_db_connection()
-        
+
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
+
         query = """
-            SELECT 
-                DATE(p.created_at) as prescription_date,
-                COUNT(DISTINCT p.id) as unique_count
+            SELECT
+                (p.created_at AT TIME ZONE 'Asia/Kolkata')::date
+                    AS prescription_date,
+                COUNT(DISTINCT p.id) AS unique_count
             FROM public.prescriptions p
             LEFT JOIN public.centers c
                 ON c.id = p.center_id
-            WHERE 
-                DATE(p.created_at) >= %s
-                AND DATE(p.created_at) <= %s
-                AND (%s IS NULL OR c.name = %s)
-            GROUP BY DATE(p.created_at)
-            ORDER BY DATE(p.created_at) ASC;
+            WHERE p.created_at >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND p.created_at < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND (%s IS NULL OR c.name = %s)
+            GROUP BY (p.created_at AT TIME ZONE 'Asia/Kolkata')::date
+            ORDER BY (p.created_at AT TIME ZONE 'Asia/Kolkata')::date ASC;
         """
-        
-        df = pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
+
+        df = pd.read_sql(
+            query,
+            conn,
+            params=(start_datetime, end_datetime, center_name, center_name)
+        )
         return df
-        
+
     except Exception as e:
         print(f"Error fetching prescription data: {e}")
         raise
@@ -169,7 +186,13 @@ def fetch_daily_prescription_count(start_date, end_date, center_name=None):
             conn.close()
 
 def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=None):
-    """Fetch day-wise workflow prescription buckets for selected IST date range."""
+    """Fetch day-wise workflow prescription buckets for selected IST date range.
+
+    Bucketing mirrors the reference query:
+      - upload_prescription_workflow -> Other OPD
+      - upload_gynae_obs_workflow    -> Gynaecology OPD
+      - anything else                -> Unknown
+    """
     conn = None
     try:
         conn = get_db_connection()
@@ -178,8 +201,9 @@ def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=No
         query = """
             WITH base AS (
                 SELECT
-                    (p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date AS created_date_ist,
-                    LOWER(COALESCE(NULLIF(TRIM(p.form_data->>'workflow_code'), ''), 'unknown')) AS workflow_code
+                    p.id,
+                    (p.created_at AT TIME ZONE 'Asia/Kolkata')::date AS created_date_ist,
+                    p.form_data->>'workflow_code' AS workflow_code
                 FROM public.prescriptions p
                 LEFT JOIN public.centers c
                     ON c.id = p.center_id
@@ -193,10 +217,11 @@ def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=No
             )
             SELECT
                 created_date_ist,
-                COUNT(CASE WHEN workflow_code = 'upload_gynae_obs_workflow' THEN 1 END) AS obs_prescriptions,
-                COUNT(CASE WHEN workflow_code = 'gynae_workflow' THEN 1 END) AS gynaec_prescriptions,
-                COUNT(CASE WHEN workflow_code = 'upload_prescription_workflow' THEN 1 END) AS paediatric_prescriptions,
-                COUNT(CASE WHEN workflow_code IN ('ipd', 'opd', 'ipd_workflow', 'opd_workflow') THEN 1 END) AS other_opd_prescriptions
+                COUNT(CASE WHEN workflow_code = 'upload_gynae_obs_workflow' THEN 1 END) AS gynaecology_opd,
+                COUNT(CASE WHEN workflow_code = 'upload_prescription_workflow' THEN 1 END) AS other_opd,
+                COUNT(CASE WHEN workflow_code IS NULL
+                            OR workflow_code NOT IN ('upload_prescription_workflow', 'upload_gynae_obs_workflow')
+                           THEN 1 END) AS unknown_workflow
             FROM base
             GROUP BY created_date_ist
             ORDER BY created_date_ist ASC;
@@ -207,23 +232,27 @@ def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=No
             conn.close()
 
 def fetch_total_prescription_count(start_date, end_date, center_name=None):
-    """Fetch total prescription count for the date range (Inclusive)"""
+    """Fetch total prescription count for the IST date range (inclusive)."""
     conn = None
     try:
         conn = get_db_connection()
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
         query = """
             SELECT COUNT(p.id)
             FROM public.prescriptions p
             LEFT JOIN public.centers c
                 ON c.id = p.center_id
-            WHERE 
-                DATE(p.created_at) >= %s
-                AND DATE(p.created_at) <= %s
-                AND (%s IS NULL OR c.name = %s);
+            WHERE p.created_at >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND p.created_at < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND (%s IS NULL OR c.name = %s);
         """
-        # Note: Using <= end_date to be inclusive, matching the opportunities logic
         cur = conn.cursor()
-        cur.execute(query, (start_date, end_date, center_name, center_name))
+        cur.execute(query, (start_datetime, end_datetime, center_name, center_name))
         count = cur.fetchone()[0]
         return count
         
@@ -1292,16 +1321,15 @@ def create_prescription_trend_sheet(wb, df, start_date, end_date):
 def create_workflow_prescription_trend_sheet(wb, df):
     """Create day-wise workflow bucket trend sheet with graph."""
     ws = wb.create_sheet("Workflow Rx Trend", 1)
-    ws.merge_cells('A1:G1')
+    ws.merge_cells('A1:F1')
     ws['A1'] = "Daily Workflow Prescription Trend"
     apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
 
     headers = [
         'Date',
-        'Obs Prescriptions',
-        'Gynaec Prescriptions',
-        'Paediatric Prescriptions',
-        'Other OPD Prescriptions',
+        'Gynaecology OPD',
+        'Other OPD',
+        'Unknown',
         'Total Prescriptions',
         'Total Label'
     ]
@@ -1317,35 +1345,32 @@ def create_workflow_prescription_trend_sheet(wb, df):
 
     tdf = df.copy()
     tdf['created_date_ist'] = pd.to_datetime(tdf['created_date_ist'])
-    for col in ['obs_prescriptions', 'gynaec_prescriptions', 'paediatric_prescriptions', 'other_opd_prescriptions']:
+    for col in ['gynaecology_opd', 'other_opd', 'unknown_workflow']:
         tdf[col] = pd.to_numeric(tdf[col], errors='coerce').fillna(0).astype(int)
     tdf['total_prescriptions'] = (
-        tdf['obs_prescriptions']
-        + tdf['gynaec_prescriptions']
-        + tdf['paediatric_prescriptions']
-        + tdf['other_opd_prescriptions']
+        tdf['gynaecology_opd']
+        + tdf['other_opd']
+        + tdf['unknown_workflow']
     )
 
     row = 4
     for _, r in tdf.iterrows():
         ws[f'A{row}'] = r['created_date_ist'].strftime('%d-%b')
-        ws[f'B{row}'] = int(r['obs_prescriptions'])
-        ws[f'C{row}'] = int(r['gynaec_prescriptions'])
-        ws[f'D{row}'] = int(r['paediatric_prescriptions'])
-        ws[f'E{row}'] = int(r['other_opd_prescriptions'])
-        ws[f'F{row}'] = int(r['total_prescriptions'])
-        ws[f'G{row}'] = f"{int(r['total_prescriptions'])}"
-        for col in ['A', 'B', 'C', 'D', 'E', 'F', 'G']:
+        ws[f'B{row}'] = int(r['gynaecology_opd'])
+        ws[f'C{row}'] = int(r['other_opd'])
+        ws[f'D{row}'] = int(r['unknown_workflow'])
+        ws[f'E{row}'] = int(r['total_prescriptions'])
+        ws[f'F{row}'] = f"{int(r['total_prescriptions'])}"
+        for col in ['A', 'B', 'C', 'D', 'E', 'F']:
             apply_cell_style(ws[f'{col}{row}'], align_h='center')
         row += 1
 
     ws.column_dimensions['A'].width = 12
-    ws.column_dimensions['B'].width = 18
-    ws.column_dimensions['C'].width = 20
-    ws.column_dimensions['D'].width = 22
-    ws.column_dimensions['E'].width = 22
-    ws.column_dimensions['F'].width = 18
-    ws.column_dimensions['G'].width = 12
+    ws.column_dimensions['B'].width = 20
+    ws.column_dimensions['C'].width = 18
+    ws.column_dimensions['D'].width = 14
+    ws.column_dimensions['E'].width = 18
+    ws.column_dimensions['F'].width = 12
 
     bar = BarChart()
     bar.type = "col"
@@ -1355,7 +1380,7 @@ def create_workflow_prescription_trend_sheet(wb, df):
     bar.height = 9
     bar.width = 22
 
-    data = Reference(ws, min_col=2, min_row=3, max_col=5, max_row=row - 1)
+    data = Reference(ws, min_col=2, min_row=3, max_col=4, max_row=row - 1)
     cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
     bar.add_data(data, titles_from_data=True)
     bar.set_categories(cats)
@@ -1366,14 +1391,12 @@ def create_workflow_prescription_trend_sheet(wb, df):
         bar.series[1].graphicalProperties.solidFill = "C0504D"
     if len(bar.series) > 2:
         bar.series[2].graphicalProperties.solidFill = "9BBB59"
-    if len(bar.series) > 3:
-        bar.series[3].graphicalProperties.solidFill = "8064A2"
 
     line = LineChart()
     line.y_axis.title = "Total"
     line.y_axis.axId = 200
     line.y_axis.crosses = "max"
-    line_data = Reference(ws, min_col=6, min_row=3, max_col=6, max_row=row - 1)
+    line_data = Reference(ws, min_col=5, min_row=3, max_col=5, max_row=row - 1)
     line.add_data(line_data, titles_from_data=True)
     line.set_categories(cats)
     if line.series:
@@ -1381,7 +1404,7 @@ def create_workflow_prescription_trend_sheet(wb, df):
         line.series[0].graphicalProperties.line.solidFill = "ED7D31"
 
     bar += line
-    ws.add_chart(bar, "I3")
+    ws.add_chart(bar, "H3")
 
 def create_opportunities_sheet(wb, df, end_date, total_prescriptions):
     """Create Sheet 2: Opportunities Captured (using total_prescriptions)"""
