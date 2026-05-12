@@ -1,4 +1,3 @@
-import os
 import textwrap
 import psycopg2
 import openpyxl
@@ -472,8 +471,7 @@ for r_idx, row_data in enumerate(raw_cases, 2):
 
 auto_width(ws_raw, len(raw_headers))
 
-script_dir = os.path.dirname(os.path.abspath(__file__))
-outpath = os.path.join(script_dir, "pending_cases_analytics.xlsx")
+outpath = r"C:\Users\Aryan\OneDrive\Desktop\Whatsapp Automation\pending_cases_analytics.xlsx"
 wb.save(outpath)
 print(f"\nSaved to: {outpath}")
 

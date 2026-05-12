@@ -13,7 +13,7 @@ import argparse
 import os
 import re
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 import psycopg2
 import psycopg2.extras
@@ -595,7 +595,13 @@ def main():
             print(f"ERROR: Invalid date format '{args.date}'. Use YYYY-MM-DD.")
             sys.exit(1)
     else:
-        run_date = date.today() - timedelta(days=2)
+        while True:
+            user_input = input("Enter report date (YYYY-MM-DD): ").strip()
+            try:
+                run_date = datetime.strptime(user_input, "%Y-%m-%d").date()
+                break
+            except ValueError:
+                print(f"Invalid date format '{user_input}'. Please use YYYY-MM-DD.")
 
     print(f"Generating IPD Advisory Report for {run_date} ...")
 

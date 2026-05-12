@@ -67,6 +67,46 @@ EXCLUDED_IDS = [
 
 PA_MAPPING_FILE = os.path.join(os.path.dirname(__file__), 'PA doctor mapping.xlsx')
 
+# Hardcoded email → department mapping (mirrors generate_analytics.py).
+# Used by the Pending Opportunities slide so dept attribution matches that report exactly.
+EMAIL_DEPT_MAP = {
+    'anila@kalaam.com':         'Medical Gastroenterology',
+    'anjali@kalaam.com':        'Obstetrics & Gynaecology',
+    'aruna@kalaam.com':         'Obstetrics & Gynaecology',
+    'bhagya@kalaam.com':        'Medical Gastroenterology',
+    'bhavitha@kalaam.com':      'Surgical Oncology',
+    'chinna@kalaam.com':        'Orthopaedics',
+    'deepika@kalaam.com':       'Cardiology',
+    'devika@kalaam.com':        'Neurology',
+    'durgeshwari@kalaam.com':   'Neuro Surgery',
+    'grace@kalaam.com':         'Orthopaedics',
+    'harshini@kalaam.com':      'Neuro Surgery',
+    'hasini@kalaam.com':        'Medical Gastroenterology',
+    'irfan@kalaam.com':         'ENT',
+    'jani@kalaam.com':          'Neurology',
+    'kunta@kalaam.com':         'Medical Gastroenterology',
+    'manasa@kalaam.com':        'Neurology',
+    'mary@kalaam.com':          'Surgical Oncology',
+    'prabhu@kalaam.com':        'Cardiology',
+    'pragnya@kalaam.com':       'Neuro Surgery',
+    'remidala@kalaam.com':      'Orthopaedics',
+    'sabavath@kalaam.com':      'Nephrology',
+    'sahruja@kalaam.com':       'Obstetrics & Gynaecology',
+    'santhosh@kalaam.com':      'Medical Gastroenterology',
+    'soumitra@kalaam.com':      'Urology',
+    'soumya@kalaam.com':        'Neurology',
+    'srilekha@kalaam.com':      'Orthopaedics',
+    'sumanth@kalaam.com':       'Neuro Surgery',
+    'surendra@kalaam.com':      'Cardiology',
+    'swetha@kalaam.com':        'Surgical Oncology',
+    'syeda@kalaam.com':         'Nephrology',
+    'tabassum@kalaam.com':      'ENT',
+    'thara@kalaam.com':         'Medical Gastroenterology',
+    'vishal@kalaam.com':        'Oncology',
+    'yatham@kalaam.com':        'Urology',
+    'yerolla@kalaam.com':       'Cardiology',
+}
+
 
 def load_pa_mapping():
     """Load PA → (doctor, department) from 'PA doctor mapping.xlsx'.
@@ -118,7 +158,7 @@ def get_db_connection():
     return psycopg2.connect(**conn_kwargs)
 
 
-def style(cell, bg=None, fc='000000', bold=False, ah='left', av='center', wrap=True, border=True, size=11):
+def style(cell, bg=None, fc='000000', bold=False, ah='center', av='center', wrap=True, border=True, size=11):
     if bg:
         cell.fill = PatternFill(start_color=bg, end_color=bg, fill_type='solid')
     cell.font = Font(name='Calibri', size=size, bold=bold, color=fc)
@@ -596,14 +636,13 @@ def build_report_sheet(wb, df, start_date, end_date):
     ws = wb.active
     ws.title = "Not Interested Patients"
 
-    headers = ['Department', 'Patient Name', 'Client UHID', 'Doctor Name', 'PA Name',
-               'Task Type', 'Remarks']
+    headers = ['Client UHID', 'Patient Name', 'PA Name', 'Remarks']
     n_cols = len(headers)
     last_col = get_column_letter(n_cols)
 
     # Title
     ws.merge_cells(f'A1:{last_col}1')
-    ws['A1'] = (f"Not Interested Patients - Department / Doctor / PA Wise  "
+    ws['A1'] = (f"Not Interested Patients  "
                 f"({_date_range_label(start_date, end_date)})")
     style(ws['A1'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center', size=13)
     ws.row_dimensions[1].height = 32
@@ -619,69 +658,40 @@ def build_report_sheet(wb, df, start_date, end_date):
         style(ws.cell(row=3, column=1, value="No 'Not Interested' patients found for the selected date range."),
               bg=COLORS['peach'], bold=True, ah='center')
     else:
-        df_sorted = df.sort_values(['department', 'doctor_name', 'agent_name',
-                                     'patient_name', 'call_time_ist', 'task_type'])
+        # One row per unique patient — pick the first call's remarks/agent for the patient
+        df_sorted = df.sort_values(['agent_name', 'patient_name', 'call_time_ist'])
+        seen_patients = set()
+        rows_to_emit = []
+        for _, r in df_sorted.iterrows():
+            pid = r['patient_id']
+            if pid in seen_patients:
+                continue
+            seen_patients.add(pid)
+            rows_to_emit.append(r)
 
         row = 3
-        current_dept = None
-        current_doc = None
         row_toggle = False
-
-        for _, r in df_sorted.iterrows():
-            dept = r['department']
-            doc = r['doctor_name']
-
-            # Department band
-            if dept != current_dept:
-                ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=n_cols)
-                ni_dept = int(df_sorted[df_sorted['department'] == dept]['patient_id'].nunique())
-                ws.cell(row=row, column=1,
-                        value=f"DEPARTMENT: {dept}   ({ni_dept} NI patient{'s' if ni_dept != 1 else ''})")
-                style(ws.cell(row=row, column=1), bg=COLORS['dept_band'],
-                      fc=COLORS['white'], bold=True, ah='center', size=12)
-                ws.row_dimensions[row].height = 22
-                row += 1
-                current_dept = dept
-                current_doc = None
-
-            # Doctor band
-            if doc != current_doc:
-                ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=n_cols)
-                ni_doc = int(df_sorted[(df_sorted['department'] == dept) &
-                                       (df_sorted['doctor_name'] == doc)]['patient_id'].nunique())
-                ws.cell(row=row, column=1,
-                        value=f"   Doctor: {doc}   ({ni_doc} NI patient{'s' if ni_doc != 1 else ''})")
-                style(ws.cell(row=row, column=1), bg=COLORS['doctor_band'],
-                      fc=COLORS['black'], bold=True, ah='center')
-                ws.row_dimensions[row].height = 20
-                row += 1
-                current_doc = doc
-                row_toggle = False
-
-            # Patient row
+        for r in rows_to_emit:
             row_bg = COLORS['row_alt'] if row_toggle else COLORS['white']
             row_toggle = not row_toggle
 
-            ws.cell(row=row, column=1, value=dept)
+            ws.cell(row=row, column=1, value=str(r['client_uhid']) if r['client_uhid'] else '')
             ws.cell(row=row, column=2, value=str(r['patient_name']) if r['patient_name'] else '')
-            ws.cell(row=row, column=3, value=str(r['client_uhid']) if r['client_uhid'] else '')
-            ws.cell(row=row, column=4, value=doc)
-            ws.cell(row=row, column=5, value=str(r['agent_name']) if r['agent_name'] else '')
-            ws.cell(row=row, column=6, value=str(r['task_type']) if r['task_type'] else '')
-            ws.cell(row=row, column=7, value=str(r['remarks']) if r['remarks'] else '')
+            ws.cell(row=row, column=3, value=str(r['agent_name']) if r['agent_name'] else '')
+            ws.cell(row=row, column=4, value=str(r['remarks']) if r['remarks'] else '')
             for ci in range(1, n_cols + 1):
                 style(ws.cell(row=row, column=ci), bg=row_bg, ah='center')
             row += 1
 
         # Grand total
-        total = int(df_sorted['patient_id'].nunique())
+        total = len(rows_to_emit)
         ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=n_cols)
         ws.cell(row=row, column=1, value=f"TOTAL NOT INTERESTED PATIENTS: {total}")
         style(ws.cell(row=row, column=1),
               bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
         ws.row_dimensions[row].height = 24
 
-    widths = [22, 28, 18, 28, 22, 18, 55]
+    widths = [18, 28, 22, 55]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -790,11 +800,14 @@ def fetch_agent_engagement(start_date, end_date):
         c.call_reason,
         ps.priority_status,
         ps.priority_level,
-        COALESCE(NULLIF(TRIM(pv.department), ''), 'Unknown') AS department
+        COALESCE(NULLIF(TRIM(pv.department), ''), 'Unknown')  AS department,
+        COALESCE(NULLIF(TRIM(pv.doctor_name), ''), '')        AS doctor_name
     FROM calls c
     LEFT JOIN priority_status ps ON ps.patient_id = c.patient_id
     LEFT JOIN LATERAL (
-        SELECT UPPER(REGEXP_REPLACE(TRIM(COALESCE(department, '')), '\\s+', ' ', 'g')) AS department
+        SELECT
+            UPPER(REGEXP_REPLACE(TRIM(COALESCE(department, '')),  '\\s+', ' ', 'g')) AS department,
+            UPPER(REGEXP_REPLACE(TRIM(COALESCE(doctor_name, '')), '\\s+', ' ', 'g')) AS doctor_name
         FROM public.patient_visits
         WHERE patient_id = c.patient_id
         ORDER BY visit_date DESC NULLS LAST, created_at DESC
@@ -822,7 +835,8 @@ def fetch_pending_data():
         va.agent_id,
         TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS agent_name,
         LOWER(COALESCE(u.email, ''))                                         AS agent_email,
-        COALESCE(NULLIF(TRIM(pv.department), ''), 'Unknown') AS department,
+        COALESCE(NULLIF(TRIM(pv.department),  ''), 'Unknown') AS department,
+        COALESCE(NULLIF(TRIM(pv.doctor_name), ''), '')        AS doctor_name,
         va.workflow_status,
         va.workflow_secondary_status,
         va.follow_up_date,
@@ -904,14 +918,18 @@ def _compute_metrics(sub):
     connected = int(sub[conn_mask]['patient_id'].nunique())
     not_conn  = max(0, outreach - connected)
 
+    # Distinct connected patients (one row per patient). Patients with NULL
+    # priority_status are kept so they can be folded into Follow Up below.
     conn_pts = (sub[conn_mask][['patient_id', 'priority_status']]
-                .dropna(subset=['priority_status'])
                 .drop_duplicates(subset=['patient_id']))
 
-    visited   = int((conn_pts['priority_status'] == 'visited').sum())
-    booking   = int((conn_pts['priority_status'] == 'booking').sum())
-    follow_up = int((conn_pts['priority_status'] == 'follow_up').sum())
-    not_int   = int((conn_pts['priority_status'] == 'not_interested').sum())
+    visited = int((conn_pts['priority_status'] == 'visited').sum())
+    booking = int((conn_pts['priority_status'] == 'booking').sum())
+    not_int = int((conn_pts['priority_status'] == 'not_interested').sum())
+    # Follow Up absorbs everything that isn't Visited / Booking / Not Interested,
+    # so Visited + Bookings + Follow Up + Not Interested == Connected (no leakage
+    # of in-progress statuses like 'new', 'cost_help', 'on_medications', etc.).
+    follow_up = max(0, connected - visited - booking - not_int)
 
     return dict(
         outreach=outreach,
@@ -1003,6 +1021,7 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     pending_agent_meta    = {}  # agent_id -> agent_name (for pending-only rows)
     pending_agent_dept    = {}  # agent_id -> dept (most-frequent dept)
     pending_agent_email   = {}  # agent_id -> email (lowercase)
+    pending_agent_doctor  = {}  # agent_id -> most-frequent doctor_name
 
     if pending_df is not None and not pending_df.empty:
         pdf = pending_df.copy()
@@ -1017,6 +1036,11 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
             # Pick the dept with most pending tasks for this agent
             top_dept = sub['department'].value_counts().idxmax()
             pending_agent_dept[agent_id] = top_dept
+            # Pick the most-frequent doctor for this agent (raw-data fallback)
+            if 'doctor_name' in sub.columns:
+                docs = sub['doctor_name'].dropna().astype(str).str.strip()
+                docs = docs[docs != '']
+                pending_agent_doctor[agent_id] = docs.value_counts().idxmax() if not docs.empty else ''
         for (dept, agent_id), sub in pdf.groupby(['department', 'agent_id'], sort=False):
             pending_by_dept_agent[(dept, agent_id)] = calculate_pending_count(sub, end_date)
 
@@ -1065,12 +1089,19 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     pa_doctor_map = pa_doctor_map or {}
 
     def _doctor_for(sub_df):
-        if not pa_doctor_map:
-            return ''
-        for em in sub_df.get('agent_email', pd.Series(dtype=str)).dropna().unique():
-            doc = pa_doctor_map.get(str(em).strip().lower())
-            if doc:
-                return doc
+        # Priority 1 — PA doctor mapping (file-driven, authoritative when present).
+        if pa_doctor_map:
+            for em in sub_df.get('agent_email', pd.Series(dtype=str)).dropna().unique():
+                doc = pa_doctor_map.get(str(em).strip().lower())
+                if doc:
+                    return doc
+        # Priority 2 — fall back to the most-common doctor_name from the raw
+        # engagement data for this PA (so unmapped PAs still show a doctor).
+        if 'doctor_name' in sub_df.columns:
+            docs = sub_df['doctor_name'].dropna().astype(str).str.strip()
+            docs = docs[docs != '']
+            if not docs.empty:
+                return docs.value_counts().idxmax()
         return ''
 
     if not df.empty:
@@ -1099,9 +1130,11 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
         empty_m['pending'] = pending_cnt
         key = (dept, agent_name)
         dept_agent_metrics[key] = empty_m
-        # Look up doctor for pending-only agents via their email
+        # Doctor for pending-only agents: PA mapping first, then most-common
+        # doctor_name from this agent's pending tasks (raw-data fallback).
         email = pending_agent_email.get(agent_id, '') if pending_agent_email else ''
-        dept_agent_doctor[key] = pa_doctor_map.get(email, '') if pa_doctor_map else ''
+        mapped = pa_doctor_map.get(email, '') if pa_doctor_map else ''
+        dept_agent_doctor[key] = mapped or pending_agent_doctor.get(agent_id, '')
 
     # Per-dept totals — recompute with pending included
     dept_metrics = {}
@@ -1261,6 +1294,8 @@ def fetch_pa_pending_opportunities(end_date):
       — IPD assigned users (dept from PA mapping) + Gynaec users (dept fixed).
     unassigned_rows: list of (workflow, dept, doctor, new_cases, followup_pending).
     """
+    # SQL mirrors generate_analytics.py exactly — exclude closed/invalid sub-statuses,
+    # and exclude not_advised. follow_up_date filter parameterised on end_date.
     ipd_new_sql = """
         SELECT u.first_name || ' ' || u.last_name AS user_name,
                COUNT(*) AS case_count, u.email
@@ -1270,6 +1305,8 @@ def fetch_pa_pending_opportunities(end_date):
         WHERE w.workflow_code = 'ipd'
           AND p.workflow_status = 'new'
           AND p.workflow_secondary_status != 'couldnt_reach'
+          AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+          AND p.workflow_status != 'not_advised'
           AND p.agent_id IS NOT NULL
           AND p.is_active = TRUE
         GROUP BY u.first_name, u.last_name, u.email
@@ -1285,8 +1322,10 @@ def fetch_pa_pending_opportunities(end_date):
           AND (
               (p.workflow_status NOT IN ('new', 'not_interested', 'visited'))
               OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-                  AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+                  AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry'))
           )
+          AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+          AND p.workflow_status != 'not_advised'
           AND p.follow_up_date <= %s
           AND p.agent_id IS NOT NULL
           AND p.is_active = TRUE
@@ -1303,6 +1342,8 @@ def fetch_pa_pending_opportunities(end_date):
         WHERE w.workflow_code = 'gynae_workflow'
           AND p.workflow_status = 'new'
           AND p.workflow_secondary_status != 'couldnt_reach'
+          AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+          AND p.workflow_status != 'not_advised'
           AND p.agent_id IS NOT NULL
           AND p.is_active = TRUE
         GROUP BY u.first_name, u.last_name, u.email
@@ -1319,8 +1360,10 @@ def fetch_pa_pending_opportunities(end_date):
           AND (
               (p.workflow_status NOT IN ('new', 'not_interested', 'visited'))
               OR (p.workflow_status = 'new' AND p.workflow_secondary_status = 'couldnt_reach'
-                  AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_enquiry'))
+                  AND p.workflow_secondary_sub_status NOT IN ('no_number', 'wrong_number', 'invalid_number', 'closed_inquiry'))
           )
+          AND (p.workflow_secondary_sub_status IS NULL OR p.workflow_secondary_sub_status NOT IN ('invalid_number', 'wrong_number', 'no_number', 'closed_inquiry'))
+          AND p.workflow_status != 'not_advised'
           AND p.follow_up_date <= %s
           AND p.agent_id IS NOT NULL
           AND p.is_active = TRUE
@@ -1407,7 +1450,7 @@ def fetch_pa_pending_opportunities(end_date):
     return combined, list(unassigned_ipd) + list(unassigned_gynae)
 
 
-def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_dept_map):
+def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows):
     """Builds 'IPD Assigned' + 'Unassigned Cases' sheets — same format as
     generate_analytics(1).py output (pending_cases_analytics.xlsx)."""
     from collections import defaultdict
@@ -1437,8 +1480,7 @@ def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_
         for col in range(1, cols + 1):
             cell = ws.cell(row=row, column=col)
             cell.border = g_border
-            if col > 1:
-                cell.alignment = Alignment(horizontal='center')
+            cell.alignment = Alignment(horizontal='center', vertical='center')
 
     def g_add_total_row(ws, row, cols, values):
         for col in range(1, cols + 1):
@@ -1447,8 +1489,7 @@ def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_
             cell.font = g_total_font
             cell.fill = g_total_fill
             cell.border = g_border
-            if col > 1:
-                cell.alignment = Alignment(horizontal='center')
+            cell.alignment = Alignment(horizontal='center', vertical='center')
 
     def g_add_dept_total_row(ws, row, cols, values):
         for col in range(1, cols + 1):
@@ -1457,8 +1498,7 @@ def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_
             cell.font = g_dept_font
             cell.fill = g_dept_fill
             cell.border = g_border
-            if col > 1:
-                cell.alignment = Alignment(horizontal='center')
+            cell.alignment = Alignment(horizontal='center', vertical='center')
 
     def g_auto_width(ws, cols):
         for col in range(1, cols + 1):
@@ -1484,14 +1524,25 @@ def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_
         ws.cell(row=2, column=c, value=h)
     g_style_header(ws, 2, 5)
 
-    # Resolve dept per row (IPD gets dept from mapping, Gynaec fixed)
-    resolved = []
-    for name, email, fallback_dept, new, fu in combined_rows:
+    # Merge IPD + Gynaec rows for the same PA (combined_rows yields one row per
+    # workflow per user); then resolve dept via EMAIL_DEPT_MAP. Mirrors
+    # generate_analytics.py — one row per user, dept from the hardcoded map.
+    by_email = defaultdict(lambda: [0, 0, ''])  # email -> [new, fu, name]
+    for name, email, _fallback_dept, new, fu in combined_rows:
         em = (email or '').strip().lower()
-        dept = pa_dept_map.get(em, '') if fallback_dept == 'IPD' else fallback_dept
+        if not em:
+            continue
+        by_email[em][0] += new
+        by_email[em][1] += fu
+        if not by_email[em][2]:
+            by_email[em][2] = name
+
+    resolved = []
+    for em, (new, fu, name) in by_email.items():
+        dept = EMAIL_DEPT_MAP.get(em, '')
         if not (dept or '').strip():
             continue
-        resolved.append((name, email, dept, new, fu))
+        resolved.append((name, em, dept, new, fu))
 
     dept_totals = defaultdict(int)
     for _n, _em, d, nw, fu in resolved:
@@ -2076,7 +2127,7 @@ def generate_report(start_date, end_date):
     build_report_sheet(wb, ni_df, start_date, end_date)
     build_ip_admission_analytics_sheet(wb, ipd_df, start_date, end_date,
                                        pending_df=pending_df, pa_doctor_map=pa_doctor_map)
-    build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_dept_map)
+    build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows)
     build_ipd_advisory_sheet(wb, adv_dept_rows, adv_total, adv_start, adv_end)
     build_engagement_raw_sheet(wb, raw_df, start_date, end_date)
     build_excluded_patients_sheet(wb, excluded_df, start_date, end_date)

@@ -98,14 +98,16 @@ def safe_pct(numer, denom):
         return f"{int(round((numer * 100) / denom))}%"
     return "0%"
 
-def compute_center_metrics(df: pd.DataFrame, center: str, today_date, month_num: int, year: int):
-    """Compute metrics for one center (or TOTAL when center=None)."""
+def compute_center_metrics(df: pd.DataFrame, center: str, start_date, end_date, month_num: int, year: int):
+    """Compute metrics for one center (or TOTAL when center=None) over [start_date, end_date]."""
+    in_range = (df['Call Date'].dt.date >= start_date) & (df['Call Date'].dt.date <= end_date)
+
     if center is not None:
-        mask_today_center = (df['Center'] == center) & (df['Call Date'].dt.date == today_date)
-        total_attempts = len(df.loc[mask_today_center])
-        connected = len(df.loc[(df['Call Status'] == 'Connected') & mask_today_center, 'Patient ID'])
-        appointments = len(df.loc[(df['Call Reason'] == 'Appointment') & mask_today_center, 'Patient ID'])
-        visits = len(df.loc[(df['Call Reason'] == 'Visited') & mask_today_center, 'Patient ID'])
+        mask_range_center = (df['Center'] == center) & in_range
+        total_attempts = len(df.loc[mask_range_center])
+        connected = len(df.loc[(df['Call Status'] == 'Connected') & mask_range_center, 'Patient ID'])
+        appointments = len(df.loc[(df['Call Reason'] == 'Appointment') & mask_range_center, 'Patient ID'])
+        visits = len(df.loc[(df['Call Reason'] == 'Visited') & mask_range_center, 'Patient ID'])
         mtd_appts = len(df.loc[(df['Call Reason'] == 'Appointment') &
                                (df['Call Date'].dt.month == month_num) &
                                (df['Call Date'].dt.year == year) &
@@ -115,11 +117,11 @@ def compute_center_metrics(df: pd.DataFrame, center: str, today_date, month_num:
                                 (df['Call Date'].dt.year == year) &
                                 (df['Center'] == center), 'Patient ID'])
     else:
-        df_today = df[df['Call Date'].dt.date == today_date]
-        total_attempts = len(df_today)
-        connected = len(df.loc[(df['Call Status'] == 'Connected') & (df['Call Date'].dt.date == today_date), 'Patient ID'])
-        appointments = len(df.loc[(df['Call Reason'] == 'Appointment') & (df['Call Date'].dt.date == today_date), 'Patient ID'])
-        visits = len(df.loc[(df['Call Reason'] == 'Visited') & (df['Call Date'].dt.date == today_date), 'Patient ID'])
+        df_range = df[in_range]
+        total_attempts = len(df_range)
+        connected = len(df.loc[(df['Call Status'] == 'Connected') & in_range, 'Patient ID'])
+        appointments = len(df.loc[(df['Call Reason'] == 'Appointment') & in_range, 'Patient ID'])
+        visits = len(df.loc[(df['Call Reason'] == 'Visited') & in_range, 'Patient ID'])
         mtd_appts = len(df.loc[(df['Call Reason'] == 'Appointment') &
                                (df['Call Date'].dt.month == month_num) &
                                (df['Call Date'].dt.year == year), 'Patient ID'])
@@ -139,11 +141,11 @@ def compute_center_metrics(df: pd.DataFrame, center: str, today_date, month_num:
         safe_pct(visits + appointments, connected)
     ]
 
-def compute_block(df: pd.DataFrame, centers: list, today_date, month_num: int, year: int):
+def compute_block(df: pd.DataFrame, centers: list, start_date, end_date, month_num: int, year: int):
     """Return (ordered_center_cols_including_Total, metrics_dict)."""
     cols = list(centers) + ['Total']
-    out = {c: compute_center_metrics(df, c, today_date, month_num, year) for c in centers}
-    out['Total'] = compute_center_metrics(df, None, today_date, month_num, year)
+    out = {c: compute_center_metrics(df, c, start_date, end_date, month_num, year) for c in centers}
+    out['Total'] = compute_center_metrics(df, None, start_date, end_date, month_num, year)
     return cols, out
 
 # -------------------------
@@ -244,18 +246,25 @@ def create_iho_table(center_df):
 # -------------------------
 # MODIFIED: Excel styling for IHO table
 # -------------------------
-def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row, table_num=1):
+def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row, table_num=1,
+                          start_date=None, end_date=None):
     """
     Write data and style a table in one go
     """
     start_col = 3  # Column C
     n_cols = df_out.shape[1]
-    
+
+    # Date label: range if given and different, else single day
+    if start_date is not None and end_date is not None and start_date != end_date:
+        date_label = f"{start_date.strftime('%d-%b-%Y')} to {end_date.strftime('%d-%b-%Y')}"
+    else:
+        date_label = today.strftime('%d-%b-%Y')
+
     # Table title
     if table_num == 1:
-        header_title = f"Center-wise Clearmedi Performance Report - {today.strftime('%d-%b-%Y')}"
+        header_title = f"Center-wise Clearmedi Performance Report - {date_label}"
     else:
-        header_title = f"IHO-wise Clearmedi Performance Report - {today.strftime('%d-%b-%Y')}"
+        header_title = f"IHO-wise Clearmedi Performance Report - {date_label}"
     
     # Row positions
     title_row = start_row
@@ -412,14 +421,44 @@ def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row
 # -------------------------
 # Main report
 # -------------------------
-def create_report_clearmedi(uri, today, config_path=None, config_dict=None, output_dir=None):
+def create_report_clearmedi(uri, today=None, config_path=None, config_dict=None, output_dir=None,
+                            start_date=None, end_date=None):
+    """
+    Generate the Clearmedi report.
+
+    Pass either:
+      - `today` (single day; range becomes [first-of-month .. today]), OR
+      - `start_date` and `end_date` (explicit range; MTD anchored on end_date's month).
+    """
+    # Resolve the reporting window
+    if start_date is not None and end_date is not None:
+        if isinstance(start_date, datetime):
+            start_dt = start_date
+        else:
+            start_dt = datetime.combine(start_date, datetime.min.time())
+        if isinstance(end_date, datetime):
+            end_dt = end_date
+        else:
+            end_dt = datetime.combine(end_date, datetime.min.time())
+        if end_dt < start_dt:
+            raise ValueError("end_date must be on or after start_date")
+        # Anchor MTD on the end date's month
+        today = end_dt
+    else:
+        if today is None:
+            today = datetime.today()
+        start_dt = today.replace(day=1)
+        end_dt = today
+
     client = pymongo.MongoClient(uri, tlsAllowInvalidCertificates=True)
     db = client['clear_medi_prod']
     col = db['call_history']
 
-    # Month-to-date window up to 'today'
-    date_min = datetime.combine(today.replace(day=1), datetime.min.time())
-    date_max = datetime.combine(today, datetime.max.time())
+    # Mongo fetch window: covers the MTD anchor month AND the user's range
+    fetch_min_anchor = datetime.combine(today.replace(day=1), datetime.min.time())
+    fetch_min_range = datetime.combine(start_dt.date(), datetime.min.time())
+    date_min = min(fetch_min_anchor, fetch_min_range)
+    date_max = datetime.combine(end_dt.date(), datetime.max.time())
 
     # All-time distinct centers per journey, so 0-value centers still appear in the report
     all_camp_centers = sorted({
@@ -485,11 +524,12 @@ def create_report_clearmedi(uri, today, config_path=None, config_dict=None, outp
     df_pdcm = df[df['Journey'] == 'ip'].copy()
 
     month_num, year = today.month, today.year
-    today_date = today.date()
+    start_d = start_dt.date()
+    end_d = end_dt.date()
 
-    # Compute camp & pdcm blocks
-    camp_cols, camp_metrics = compute_block(df_camp, camp_units, today_date, month_num, year)
-    pdcm_cols_raw, pdcm_metrics = compute_block(df_pdcm, ip_units, today_date, month_num, year)
+    # Compute camp & pdcm blocks over the [start_d, end_d] range
+    camp_cols, camp_metrics = compute_block(df_camp, camp_units, start_d, end_d, month_num, year)
+    pdcm_cols_raw, pdcm_metrics = compute_block(df_pdcm, ip_units, start_d, end_d, month_num, year)
 
     # Give PDCM columns DISTINCT names
     pdcm_cols = [f"\n{c}" for c in pdcm_cols_raw]
@@ -510,7 +550,10 @@ def create_report_clearmedi(uri, today, config_path=None, config_dict=None, outp
     # Create Excel file
     outdir = get_output_dir(output_dir)
     os.makedirs(outdir, exist_ok=True)
-    file_path = f"{outdir}/Clearmedi_Camp_PD_report_{today:%d_%b_%Y}_test1.xlsx"
+    if start_d == end_d:
+        file_path = f"{outdir}/Clearmedi_Camp_PD_report_{end_dt:%d_%b_%Y}_test1.xlsx"
+    else:
+        file_path = f"{outdir}/Clearmedi_Camp_PD_report_{start_dt:%d_%b_%Y}_to_{end_dt:%d_%b_%Y}_test1.xlsx"
 
     from openpyxl import Workbook
     wb = Workbook()
@@ -522,19 +565,21 @@ def create_report_clearmedi(uri, today, config_path=None, config_dict=None, outp
     # Write and style Table 1 (Center-wise)
     n_camp_cols = len(camp_cols)
     n_pdcm_cols = len(pdcm_cols)
-    write_and_style_table(ws_report, center_df, today, n_camp_cols, n_pdcm_cols, 
-                         start_row=3, table_num=1)
-    
+    write_and_style_table(ws_report, center_df, today, n_camp_cols, n_pdcm_cols,
+                         start_row=3, table_num=1,
+                         start_date=start_d, end_date=end_d)
+
     # Calculate position for Table 2
     table1_rows = 3 + len(METRIC_HEADERS)  # title + group + subheader + data
     spacing = 4
     table2_start_row = 3 + table1_rows + spacing
-    
+
     # Write and style Table 2 (IHO-wise with combined data)
     # For IHO table, we only have one section (combined), so pass n_cols - 1 as camp_cols
     iho_n_cols = len(iho_df.columns) - 1  # Exclude Metrics column
     write_and_style_table(ws_report, iho_df, today, iho_n_cols, 0,
-                         start_row=table2_start_row, table_num=2)
+                         start_row=table2_start_row, table_num=2,
+                         start_date=start_d, end_date=end_d)
     
     # Sheet 2: Raw data
     ws_data = wb.create_sheet("Data")
@@ -552,19 +597,32 @@ def create_report_clearmedi(uri, today, config_path=None, config_dict=None, outp
 # -------------------------
 if __name__ == "__main__":
     from datetime import date
-    
-    # UNCOMMENT BELOW BLOCK FOR MANUAL DATE INPUT (for testing)
-    user_input = input("Enter date (DD/MM/YYYY) or press Enter for today: ").strip()
-    if user_input:
-      today = datetime.strptime(user_input, "%d/%m/%Y")
+
+    # Prompt for a date range. Both blank => today's data only.
+    start_input = input("Enter START date (DD/MM/YYYY) or press Enter for today: ").strip()
+    end_input = input("Enter END date (DD/MM/YYYY) or press Enter to use START date: ").strip()
+
+    if start_input:
+        start_dt = datetime.strptime(start_input, "%d/%m/%Y")
     else:
-      today = datetime.today()
-    
-    # DEFAULT: Use today's date
-    #today = datetime.today()
-    
+        start_dt = datetime.today()
+
+    if end_input:
+        end_dt = datetime.strptime(end_input, "%d/%m/%Y")
+    else:
+        end_dt = start_dt
+
+    if end_dt < start_dt:
+        raise SystemExit("END date must be on or after START date.")
+
+    print(f"Generating report for {start_dt:%d-%b-%Y} to {end_dt:%d-%b-%Y} ...")
+
     #uri = "mongodb+srv://<user>:<pass>@<cluster-host>/?retryWrites=true&w=majority"
-    _, path = create_report_clearmedi("mongodb+srv://rishav-2:rishav123@cluster0.7pi1njv.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0", today)
+    _, path = create_report_clearmedi(
+        "mongodb+srv://rishav-2:rishav123@cluster0.7pi1njv.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0",
+        start_date=start_dt,
+        end_date=end_dt,
+    )
     print("Report saved to:", path)
 
 
@@ -581,25 +639,40 @@ class ClearmediReportGenerator:
         for key, value in kwargs.items():
             setattr(self, key, value)
     
-    def generate_report(self, target_date=None, output_dir=None, **kwargs):
-        """Generate Clearmedi report with optimized performance"""
-        if target_date is None:
-            target_date = datetime.today()
-        
+    def generate_report(self, target_date=None, output_dir=None,
+                        start_date=None, end_date=None, **kwargs):
+        """Generate Clearmedi report with optimized performance.
+
+        Pass either `target_date` (single day) or `start_date`/`end_date` (range).
+        """
         mongo_uri = kwargs.get('mongo_uri', self.mongo_uri)
         config_path = kwargs.get('config_path', self.config_path)
         config_dict = kwargs.get('config_dict', self.config_dict)
-        
+
         if not mongo_uri:
             raise ValueError("MongoDB URI is required for Clearmedi report")
-        
+
         try:
+            if start_date is not None or end_date is not None:
+                if start_date is None or end_date is None:
+                    raise ValueError("Both start_date and end_date are required for a range report")
+                return create_report_clearmedi(
+                    mongo_uri,
+                    config_path=config_path,
+                    config_dict=config_dict,
+                    output_dir=output_dir,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+
+            if target_date is None:
+                target_date = datetime.today()
             return create_report_clearmedi(
                 mongo_uri,
                 target_date,
                 config_path=config_path,
                 config_dict=config_dict,
-                output_dir=output_dir
+                output_dir=output_dir,
             )
         except Exception as e:
             logger.error(f"Clearmedi report generation failed: {e}")
