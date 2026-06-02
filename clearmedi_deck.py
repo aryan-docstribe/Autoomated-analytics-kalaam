@@ -167,6 +167,49 @@ def compute_block_range(df: pd.DataFrame, centers: list, year: int, month_num: i
     return cols, out
 
 
+def _iter_month_slices(start_date, end_date):
+    """Yield (year, month, start_day, end_day) for each calendar month
+    touched by [start_date, end_date]. Same slicing the MoM loop uses."""
+    sd = start_date.date() if isinstance(start_date, datetime) else start_date
+    ed = end_date.date()   if isinstance(end_date,   datetime) else end_date
+    y, mo = sd.year, sd.month
+    while (y, mo) <= (ed.year, ed.month):
+        last_day = calendar.monthrange(y, mo)[1]
+        s_day = sd.day if (y, mo) == (sd.year, sd.month) else 1
+        e_day = ed.day if (y, mo) == (ed.year, ed.month) else last_day
+        yield y, mo, s_day, e_day
+        if mo == 12:
+            y, mo = y + 1, 1
+        else:
+            mo += 1
+
+
+def compute_center_metrics_full_range(df: pd.DataFrame, center, start_date, end_date):
+    """Aggregate per-center metrics across the full date range as the SUM of
+    per-month metrics (matches the MoM blocks). % rows are recomputed from
+    the summed counts."""
+    totals = [0] * len(METRIC_HEADERS)
+    for y, mo, s_day, e_day in _iter_month_slices(start_date, end_date):
+        monthly = compute_center_metrics_range(df, center, y, mo, s_day, e_day)
+        for idx in NUMERIC_ROWS:
+            totals[idx] += monthly[idx]
+    totals[IDX_CONNECTIVITY_PCT] = safe_pct(
+        totals[IDX_CONNECTED_CALLS], totals[IDX_TOTAL_ATTEMPTS]
+    )
+    totals[IDX_CONVERSION_PCT] = safe_pct(
+        totals[IDX_APPOINTMENTS] + totals[IDX_VISITS],
+        totals[IDX_PATIENTS_EDUCATED]
+    )
+    return totals
+
+
+def compute_block_full_range(df: pd.DataFrame, centers: list, start_date, end_date):
+    cols = list(centers) + ['Total']
+    out = {c: compute_center_metrics_full_range(df, c, start_date, end_date) for c in centers}
+    out['Total'] = compute_center_metrics_full_range(df, None, start_date, end_date)
+    return cols, out
+
+
 # -------------------------
 # IHO Table (Camps + Post-Discharge combined)
 # -------------------------
@@ -451,6 +494,29 @@ def build_month_block_range(df: pd.DataFrame, camp_units, ip_units, year, month_
     return center_df, iho_df, len(camp_cols), len(pdcm_cols)
 
 
+def build_full_range_block(df: pd.DataFrame, camp_units, ip_units, start_date, end_date):
+    """Single block over the full [start_date, end_date] range — values are
+    the SUM of the per-month metrics (same shape/style as build_month_block_range)."""
+    df_camp = df[df['Journey'] == 'camp'].copy()
+    df_pdcm = df[df['Journey'] == 'ip'].copy()
+
+    camp_cols, camp_metrics = compute_block_full_range(df_camp, camp_units, start_date, end_date)
+    pdcm_cols_raw, pdcm_metrics = compute_block_full_range(df_pdcm, ip_units, start_date, end_date)
+
+    pdcm_cols = [f"\n{c}" for c in pdcm_cols_raw]
+
+    all_columns = ['Metrics'] + pdcm_cols + camp_cols
+    data_dict = {'Metrics': METRIC_HEADERS}
+    for raw_name, disp_name in zip(pdcm_cols_raw, pdcm_cols):
+        data_dict[disp_name] = pdcm_metrics[raw_name]
+    for c in camp_cols:
+        data_dict[c] = camp_metrics[c]
+
+    center_df = pd.DataFrame(data_dict, columns=all_columns)
+    iho_df = create_iho_table(center_df)
+    return center_df, iho_df, len(camp_cols), len(pdcm_cols)
+
+
 # -------------------------
 # Not-Interested sheet writer
 # -------------------------
@@ -630,6 +696,21 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
                               start_row=current_row, table_num=2)
         table2_rows = 3 + len(METRIC_HEADERS)
         current_row += table2_rows + 5  # extra spacing between months
+
+    # ── Final consolidated block: total for the user's full date range ──────
+    # Values = SUM of the per-month metrics above (same style/format).
+    total_label = f"{sd:%d-%b-%Y} to {ed:%d-%b-%Y} Total"
+
+    total_center_df, total_iho_df, total_n_camp, total_n_pdcm = build_full_range_block(
+        df, camp_units, ip_units, sd, ed
+    )
+    write_and_style_table(ws_report, total_center_df, total_label, total_n_camp, total_n_pdcm,
+                          start_row=current_row, table_num=1)
+    current_row += (3 + len(METRIC_HEADERS)) + 2
+
+    total_iho_n_cols = len(total_iho_df.columns) - 1
+    write_and_style_table(ws_report, total_iho_df, total_label, total_iho_n_cols, 0,
+                          start_row=current_row, table_num=2)
 
     # Sheet 2: Not Interested Remarks
     write_not_interested_sheet(wb, df)
