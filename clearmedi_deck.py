@@ -9,6 +9,7 @@ import pymongo
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, PatternFill, Font, Border, Side
 from openpyxl.utils.dataframe import dataframe_to_rows
+from openpyxl.utils import get_column_letter
 
 logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -106,16 +107,17 @@ def safe_pct(numer, denom):
 
 
 def _compute_core(df_slice: pd.DataFrame):
-    """Given a df slice (already masked), compute the 8 metric values."""
+    """Given a df slice (already masked), compute the 7 metric values."""
     total_attempts = len(df_slice)
     unique_outreached = df_slice['Patient ID'].nunique()
     connected_calls = len(df_slice[df_slice['Call Status'] == 'Connected'])
     patients_educated = df_slice.loc[df_slice['Call Status'] == 'Connected', 'Patient ID'].nunique()
-    connectivity_pct = safe_pct(connected_calls, total_attempts)
-    appointments = df_slice.loc[df_slice['Call Reason'] == 'Appointment', 'Patient ID'].nunique()
+    appointments = len(df_slice[df_slice['Call Reason'] == 'Appointment'])
     visits = df_slice.loc[df_slice['Call Reason'] == 'Visited', 'Patient ID'].nunique()
-    # Conversion % = (Appointments + Visits) / Patients Educated
-    conversion_pct = safe_pct(appointments + visits, patients_educated)
+    # Conversion % = Appointments / Patients Educated (Unique Connected)
+    conversion_pct = safe_pct(appointments, patients_educated)
+    # Connectivity % = Patients Educated (Unique Connected) / Unique Patients Outreached
+    connectivity_pct = safe_pct(patients_educated, unique_outreached)
 
     return [
         total_attempts,
@@ -193,12 +195,13 @@ def compute_center_metrics_full_range(df: pd.DataFrame, center, start_date, end_
         monthly = compute_center_metrics_range(df, center, y, mo, s_day, e_day)
         for idx in NUMERIC_ROWS:
             totals[idx] += monthly[idx]
-    totals[IDX_CONNECTIVITY_PCT] = safe_pct(
-        totals[IDX_CONNECTED_CALLS], totals[IDX_TOTAL_ATTEMPTS]
-    )
     totals[IDX_CONVERSION_PCT] = safe_pct(
-        totals[IDX_APPOINTMENTS] + totals[IDX_VISITS],
+        totals[IDX_APPOINTMENTS],
         totals[IDX_PATIENTS_EDUCATED]
+    )
+    totals[IDX_CONNECTIVITY_PCT] = safe_pct(
+        totals[IDX_PATIENTS_EDUCATED],
+        totals[IDX_UNIQUE_OUTREACHED]
     )
     return totals
 
@@ -233,12 +236,15 @@ def create_iho_table(center_df):
         return _default_metric_values()
 
     def _recompute_pct(combined):
-        # Connectivity % = Connected Calls / Total Call Attempts
-        combined[IDX_CONNECTIVITY_PCT] = safe_pct(combined[IDX_CONNECTED_CALLS], combined[IDX_TOTAL_ATTEMPTS])
-        # Conversion % = (Appointments + Visits) / Patients Educated
+        # Conversion % = Appointments / Patients Educated (Unique Connected)
         combined[IDX_CONVERSION_PCT] = safe_pct(
-            combined[IDX_APPOINTMENTS] + combined[IDX_VISITS],
+            combined[IDX_APPOINTMENTS],
             combined[IDX_PATIENTS_EDUCATED]
+        )
+        # Connectivity % = Patients Educated (Unique Connected) / Unique Patients Outreached
+        combined[IDX_CONNECTIVITY_PCT] = safe_pct(
+            combined[IDX_PATIENTS_EDUCATED],
+            combined[IDX_UNIQUE_OUTREACHED]
         )
         return combined
 
@@ -415,6 +421,7 @@ def write_and_style_table(ws, df_out, month_label, n_camp_cols, n_pdcm_cols, sta
     for row_idx, row_data in enumerate(df_out.values):
         excel_row = data_start_row + row_idx
         is_conversion_row = (row_idx == IDX_CONVERSION_PCT)
+        is_connectivity_row = (row_idx == IDX_CONNECTIVITY_PCT)
         for col_idx, value in enumerate(row_data):
             cell = ws.cell(row=excel_row, column=start_col + col_idx)
             cell.value = value
@@ -425,6 +432,9 @@ def write_and_style_table(ws, df_out, month_label, n_camp_cols, n_pdcm_cols, sta
                 # Metrics name column
                 if is_conversion_row:
                     cell.fill = conversion_fill
+                    cell.font = Font(bold=True)
+                elif is_connectivity_row:
+                    cell.fill = total_fill
                     cell.font = Font(bold=True)
                 else:
                     cell.fill = metrics_fill
@@ -438,13 +448,16 @@ def write_and_style_table(ws, df_out, month_label, n_camp_cols, n_pdcm_cols, sta
                 if is_conversion_row:
                     cell.fill = conversion_fill
                     cell.font = Font(bold=True, color="1F4E1A")
+                elif is_connectivity_row:
+                    cell.fill = total_fill
+                    cell.font = Font(bold=True)
                 elif is_total_col:
                     cell.fill = total_fill
                     cell.font = Font(bold=True)
 
-    ws.column_dimensions[chr(ord('A') + start_col - 1)].width = 35
+    ws.column_dimensions[get_column_letter(start_col)].width = 35
     for i in range(1, n_cols):
-        ws.column_dimensions[chr(ord('A') + start_col + i - 1)].width = 14
+        ws.column_dimensions[get_column_letter(start_col + i)].width = 14
 
 
 # -------------------------
@@ -518,6 +531,204 @@ def build_full_range_block(df: pd.DataFrame, camp_units, ip_units, start_date, e
 
 
 # -------------------------
+# Opportunities tables (month-wise × center)
+# -------------------------
+def build_opportunities_data(db, journey: str, centers: list, month_blocks: list):
+    """
+    Count opportunities per center per month block.
+    Source: timeline.visit_date (filtered by visit_type) joined to camp_visits/ip_visits for center.
+    month_blocks: list of (year, month, start_day, end_day)
+    Returns a DataFrame: rows = centers + Total, columns = Center + month labels + Total
+    """
+    import calendar as _cal
+    from collections import defaultdict
+
+    visit_col = 'camp_visits' if journey == 'camp' else 'ip_visits'
+    visit_type = 'camp' if journey == 'camp' else 'ip'
+
+    col_labels = []
+    for (yr, m, s_day, e_day) in month_blocks:
+        last_day = _cal.monthrange(yr, m)[1]
+        if s_day == 1 and e_day == last_day:
+            label = f"{MONTH_NAMES[m-1]}-{yr % 100:02d}"
+        else:
+            label = f"{MONTH_NAMES[m-1]}-{yr % 100:02d} ({s_day}-{e_day})"
+        col_labels.append(label)
+
+    # Pre-fetch all visit_id -> center mappings for this journey (one query)
+    visit_to_center = {}
+    for v in db[visit_col].find({}, {'_id': 1, 'center': 1}):
+        cname = v['center'].get('name', '') if isinstance(v.get('center'), dict) else v.get('center', '')
+        visit_to_center[str(v['_id'])] = cname
+
+    # Build per-label counts: label -> center -> count
+    label_center_counts = {}
+    for (yr, m, s_day, e_day), label in zip(month_blocks, col_labels):
+        period_start = datetime(yr, m, s_day)
+        period_end = datetime(yr, m, e_day, 23, 59, 59)
+
+        timelines = db['timeline'].find({
+            'visit.visit_type': visit_type,
+            'visit.visit_date': {'$gte': period_start, '$lte': period_end}
+        }, {'visit.visit_id': 1, '_id': 0})
+
+        counts = defaultdict(int)
+        for t in timelines:
+            vid = str(t.get('visit', {}).get('visit_id', ''))
+            center = visit_to_center.get(vid, 'Unknown')
+            counts[center] += 1
+        label_center_counts[label] = counts
+
+    # Determine all centers found in data (union across all months + passed centers)
+    all_centers_in_data = set(centers)
+    for counts in label_center_counts.values():
+        all_centers_in_data.update(counts.keys())
+    all_centers_in_data.discard('Unknown')
+    all_centers_in_data.discard('')
+    # Use passed centers list order, append any extras
+    ordered_centers = list(centers)
+    for c in sorted(all_centers_in_data):
+        if c not in ordered_centers:
+            ordered_centers.append(c)
+
+    rows = []
+    for center in ordered_centers:
+        row = {'Center': center}
+        for label in col_labels:
+            row[label] = label_center_counts[label].get(center, 0)
+        rows.append(row)
+
+    total_row = {'Center': 'Total'}
+    for label in col_labels:
+        total_row[label] = sum(r[label] for r in rows)
+    rows.append(total_row)
+
+    result_df = pd.DataFrame(rows, columns=['Center'] + col_labels)
+    result_df['Total'] = result_df[col_labels].sum(axis=1)
+    return result_df
+
+
+def write_opportunities_table(ws, opp_df, title: str, start_row: int, start_col: int = 3):
+    """Write a month-wise opportunities table (matching the image style)."""
+    n_rows, n_cols = opp_df.shape  # includes Center + month cols + Total
+
+    title_fill   = PatternFill(start_color="1A3F6B", end_color="1A3F6B", fill_type="solid")
+    header_fill  = PatternFill(start_color="1A3F6B", end_color="1A3F6B", fill_type="solid")
+    total_col_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    total_row_fill = PatternFill(start_color="1A3F6B", end_color="1A3F6B", fill_type="solid")
+    border = Border(
+        left=Side(style='thin', color='000000'),
+        right=Side(style='thin', color='000000'),
+        top=Side(style='thin', color='000000'),
+        bottom=Side(style='thin', color='000000')
+    )
+
+    title_row  = start_row
+    header_row = start_row + 1
+    data_start = start_row + 2
+
+    # Title row (merged across all columns)
+    ws.merge_cells(start_row=title_row, start_column=start_col,
+                   end_row=title_row, end_column=start_col + n_cols - 1)
+    tcell = ws.cell(row=title_row, column=start_col)
+    tcell.value = title
+    tcell.alignment = Alignment(horizontal="center", vertical="center")
+    tcell.font = Font(bold=True, color="FFFFFF", size=12)
+    tcell.fill = title_fill
+    tcell.border = border
+    ws.row_dimensions[title_row].height = 26
+    for c in range(start_col + 1, start_col + n_cols):
+        ws.cell(row=title_row, column=c).fill = title_fill
+        ws.cell(row=title_row, column=c).border = border
+
+    # Header row
+    for col_idx, col_name in enumerate(opp_df.columns):
+        cell = ws.cell(row=header_row, column=start_col + col_idx)
+        cell.value = col_name
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+        if col_name == 'Total':
+            cell.font = Font(bold=True, color="000000")
+            cell.fill = total_col_fill
+        elif col_name == 'Center':
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+        else:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+    ws.row_dimensions[header_row].height = 20
+
+    # Data rows
+    for r_idx, row_data in enumerate(opp_df.itertuples(index=False)):
+        excel_row = data_start + r_idx
+        is_total_row = (row_data[0] == 'Total')
+        for col_idx, value in enumerate(row_data):
+            cell = ws.cell(row=excel_row, column=start_col + col_idx)
+            cell.value = value
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+            col_name = opp_df.columns[col_idx]
+            if is_total_row:
+                cell.fill = total_row_fill
+                cell.font = Font(bold=True, color="FFFFFF")
+            elif col_name == 'Total':
+                cell.fill = total_col_fill
+                cell.font = Font(bold=True)
+        ws.row_dimensions[excel_row].height = 18
+
+    # Column widths
+    ws.column_dimensions[get_column_letter(start_col)].width = 10
+    for i in range(1, n_cols):
+        ws.column_dimensions[get_column_letter(start_col + i)].width = 12
+
+    return data_start + n_rows  # next available row after this table
+
+
+def build_pending_data(db, journey: str, centers: list):
+    """
+    Current snapshot of pending cases (New + Follow Up + Appointment) per center.
+    Returns a DataFrame: rows = centers + Total, columns = Center | New | Follow Up | Appointment | Total
+    """
+    from collections import defaultdict
+
+    PENDING_STATUSES = ['Follow Up', 'Appointment']
+
+    # center -> status -> count
+    counts = {c: {s: 0 for s in PENDING_STATUSES} for c in centers}
+    extra_centers = defaultdict(lambda: {s: 0 for s in PENDING_STATUSES})
+
+    for status in PENDING_STATUSES:
+        for p in db['patients'].find({'journey': journey, 'status': status}, {'center': 1}):
+            center = p.get('center', '')
+            if not center:
+                continue
+            if center in counts:
+                counts[center][status] += 1
+            else:
+                extra_centers[center][status] += 1
+
+    ordered = list(centers)
+    for c in sorted(extra_centers):
+        ordered.append(c)
+        counts[c] = extra_centers[c]
+
+    rows = []
+    for center in ordered:
+        row = {'Center': center}
+        row.update(counts[center])
+        row['Total'] = sum(counts[center].values())
+        rows.append(row)
+
+    total_row = {'Center': 'Total'}
+    for s in PENDING_STATUSES:
+        total_row[s] = sum(counts[c][s] for c in ordered)
+    total_row['Total'] = sum(total_row[s] for s in PENDING_STATUSES)
+    rows.append(total_row)
+
+    return pd.DataFrame(rows, columns=['Center'] + PENDING_STATUSES + ['Total'])
+
+
+# -------------------------
 # Not-Interested sheet writer
 # -------------------------
 def write_not_interested_sheet(wb, df_all: pd.DataFrame):
@@ -582,7 +793,7 @@ def write_not_interested_sheet(wb, df_all: pd.DataFrame):
     # Column widths
     widths = {0: 12, 1: 28, 2: 12, 3: 10, 4: 18, 5: 18, 6: 60}
     for i, w in widths.items():
-        ws.column_dimensions[chr(ord('A') + start_col + i - 1)].width = w
+        ws.column_dimensions[get_column_letter(start_col + i)].width = w
 
 
 # -------------------------
@@ -593,14 +804,15 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
     Month-on-month Clearmedi deck report between start_date and end_date (inclusive).
     Builds one block per calendar month that the range touches.
     """
+    print(f"[1/9] Connecting to MongoDB...")
     client = pymongo.MongoClient(uri, tlsAllowInvalidCertificates=True)
     db = client['clear_medi_prod']
     col = db['call_history']
 
-    # Fetch from start_date 00:00 to end_date 23:59:59
     date_min = datetime.combine(start_date.date() if isinstance(start_date, datetime) else start_date, datetime.min.time())
     date_max = datetime.combine(end_date.date() if isinstance(end_date, datetime) else end_date, datetime.max.time())
 
+    print(f"[2/9] Fetching call history ({date_min.date()} to {date_max.date()})...")
     data = []
     for call in col.find({'updated_at': {'$gte': date_min, '$lte': date_max}}):
         data.append({
@@ -614,7 +826,7 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
             'Agent Name': call.get('updated_by', {}).get('name', ''),
             'Journey': call.get('journey', '')
         })
-    client.close()
+    print(f"        {len(data)} call records fetched.")
 
     df = pd.DataFrame(data)
     if not df.empty:
@@ -632,8 +844,9 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
     derived_cfg = derive_units_from_data(df)
     camp_units = cfg.get("camp_units") or derived_cfg["camp_units"]
     ip_units = cfg.get("ip_units") or derived_cfg["ip_units"]
+    print(f"        Camp centers: {camp_units}")
+    print(f"        IP centers:   {ip_units}")
 
-    # Output
     outdir = get_output_dir(output_dir)
     os.makedirs(outdir, exist_ok=True)
     sd = start_date.date() if isinstance(start_date, datetime) else start_date
@@ -644,20 +857,16 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
     ws_report = wb.active
     ws_report.title = "MoM Report"
 
-    current_row = 3  # start row
+    current_row = 3
 
-    # Build list of (year, month, period_start_day, period_end_day) blocks
-    # from start_date to end_date, slicing per calendar month
     month_blocks = []
     cur_year, cur_month = sd.year, sd.month
     while (cur_year < ed.year) or (cur_year == ed.year and cur_month <= ed.month):
         last_day_of_month = calendar.monthrange(cur_year, cur_month)[1]
-        # Period start
         if cur_year == sd.year and cur_month == sd.month:
             period_start_day = sd.day
         else:
             period_start_day = 1
-        # Period end
         if cur_year == ed.year and cur_month == ed.month:
             period_end_day = ed.day
         else:
@@ -665,42 +874,38 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
 
         month_blocks.append((cur_year, cur_month, period_start_day, period_end_day))
 
-        # Advance to next month
         if cur_month == 12:
             cur_year += 1
             cur_month = 1
         else:
             cur_month += 1
 
-    # Iterate month blocks
-    for (yr, m, p_start, p_end) in month_blocks:
+    print(f"[3/9] Building MoM report sheet ({len(month_blocks)} month block(s))...")
+    for i, (yr, m, p_start, p_end) in enumerate(month_blocks, 1):
         last_day_of_month = calendar.monthrange(yr, m)[1]
         if p_start == 1 and p_end == last_day_of_month:
             month_label = f"{MONTH_FULL_NAMES[m-1]}-{yr % 100:02d}"
         else:
             month_label = f"{MONTH_FULL_NAMES[m-1]}-{yr % 100:02d} ({p_start}-{p_end})"
 
+        print(f"        [{i}/{len(month_blocks)}] {month_label}...")
         center_df, iho_df, n_camp_cols, n_pdcm_cols = build_month_block_range(
             df, camp_units, ip_units, yr, m, p_start, p_end
         )
 
-        # Table 1: Center-wise
         write_and_style_table(ws_report, center_df, month_label, n_camp_cols, n_pdcm_cols,
                               start_row=current_row, table_num=1)
-        table1_rows = 3 + len(METRIC_HEADERS)  # title + group + subheader + data
+        table1_rows = 3 + len(METRIC_HEADERS)
         current_row += table1_rows + 2
 
-        # Table 2: IHO-wise
         iho_n_cols = len(iho_df.columns) - 1
         write_and_style_table(ws_report, iho_df, month_label, iho_n_cols, 0,
                               start_row=current_row, table_num=2)
         table2_rows = 3 + len(METRIC_HEADERS)
-        current_row += table2_rows + 5  # extra spacing between months
+        current_row += table2_rows + 5
 
-    # ── Final consolidated block: total for the user's full date range ──────
-    # Values = SUM of the per-month metrics above (same style/format).
+    print(f"[4/9] Building consolidated total block...")
     total_label = f"{sd:%d-%b-%Y} to {ed:%d-%b-%Y} Total"
-
     total_center_df, total_iho_df, total_n_camp, total_n_pdcm = build_full_range_block(
         df, camp_units, ip_units, sd, ed
     )
@@ -712,17 +917,69 @@ def create_deck_report(uri, start_date, end_date, config_path=None, config_dict=
     write_and_style_table(ws_report, total_iho_df, total_label, total_iho_n_cols, 0,
                           start_row=current_row, table_num=2)
 
-    # Sheet 2: Not Interested Remarks
+    print(f"[5/9] Fetching opportunities data (camp visits)...")
+    opp_client = pymongo.MongoClient(uri, tlsAllowInvalidCertificates=True)
+    opp_db = opp_client['clear_medi_prod']
+
+    camp_opp_df = build_opportunities_data(opp_db, 'camp', camp_units, month_blocks)
+    print(f"        Camp opportunities done. Total: {camp_opp_df.loc[camp_opp_df['Center']=='Total', 'Total'].values[0]}")
+
+    print(f"[6/9] Fetching opportunities data (IP/post-discharge visits)...")
+    ip_opp_df = build_opportunities_data(opp_db, 'ip', ip_units, month_blocks)
+    print(f"        IP opportunities done. Total: {ip_opp_df.loc[ip_opp_df['Center']=='Total', 'Total'].values[0]}")
+
+    print(f"[7/9] Fetching pending cases (camp)...")
+    camp_pending_df = build_pending_data(opp_db, 'camp', camp_units)
+    print(f"        Camp pending done. Total: {camp_pending_df.loc[camp_pending_df['Center']=='Total', 'Total'].values[0]}")
+
+    print(f"[8/9] Fetching pending cases (IP/post-discharge)...")
+    ip_pending_df = build_pending_data(opp_db, 'ip', ip_units)
+    print(f"        IP pending done. Total: {ip_pending_df.loc[ip_pending_df['Center']=='Total', 'Total'].values[0]}")
+
+    opp_client.close()
+
+    ws_opp = wb.create_sheet("Opportunities")
+    opp_row = 3
+    opp_start_col = 3
+
+    opp_row = write_opportunities_table(
+        ws_opp, camp_opp_df,
+        "Month-wise Camp Opportunities Created",
+        start_row=opp_row, start_col=opp_start_col
+    )
+    opp_row += 3
+
+    opp_row = write_opportunities_table(
+        ws_opp, ip_opp_df,
+        "Month-wise Post Discharge Opportunities Created",
+        start_row=opp_row, start_col=opp_start_col
+    )
+    opp_row += 3
+
+    opp_row = write_opportunities_table(
+        ws_opp, camp_pending_df,
+        "Camp Pending Cases",
+        start_row=opp_row, start_col=opp_start_col
+    )
+    opp_row += 3
+
+    write_opportunities_table(
+        ws_opp, ip_pending_df,
+        "Post Discharge Pending Cases",
+        start_row=opp_row, start_col=opp_start_col
+    )
+
     write_not_interested_sheet(wb, df)
 
-    # Sheet 3: Raw data
     ws_data = wb.create_sheet("Raw Data")
     for r_idx, row in enumerate(dataframe_to_rows(df, index=False, header=True), 1):
         for c_idx, value in enumerate(row, 1):
             ws_data.cell(row=r_idx, column=c_idx, value=value)
 
+    print(f"[9/9] Saving workbook to {file_path}...")
     wb.save(file_path)
     wb.close()
+    print(f"      Done! Report saved to: {file_path}")
 
     return df, file_path
 
@@ -782,3 +1039,4 @@ class ClearmediDeckReportGenerator:
         except Exception as e:
             logger.error(f"Clearmedi deck report generation failed: {e}")
             raise
+	

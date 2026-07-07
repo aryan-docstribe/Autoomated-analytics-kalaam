@@ -41,13 +41,19 @@ COLORS = {
     'peach': 'FCE4D6'
 }
 
+ADMIN_USER_IDS = [
+    'CdJs2fBjXkYaX1dE1yA4tDKypgN2',  # Admin User
+]
+
 ACTION_NAME_MAPPING = {
     'ip_admission': 'Admission',
     'vaccination': 'Vaccination',
     'radiology_test': 'Radiology',
     'lab_test': 'Lab Test',
     'follow_up': 'Follow Up',
-    'obstetrics': 'Obstetrics'
+    'obstetrics': 'Obstetrics',
+    'procedure': 'Procedure',
+    'physiotherapy': 'Physiotherapy'
 }
 
 def get_db_connection():
@@ -185,6 +191,122 @@ def fetch_daily_prescription_count(start_date, end_date, center_name=None):
         if conn:
             conn.close()
 
+def fetch_manual_uploader_wise(start_date, end_date, center_name=None):
+    """Fetch uploader-wise prescription counts AND day-wise uploader counts, both excluding admin IDs."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
+
+        summary_query = """
+            SELECT
+                COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by) AS uploader,
+                COUNT(DISTINCT p.id) AS prescriptions_count
+            FROM public.prescriptions p
+            LEFT JOIN public.users u
+                ON u.id = p.uploaded_by
+            LEFT JOIN public.centers c
+                ON c.id = p.center_id
+            WHERE p.created_at >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND p.created_at < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND (%s IS NULL OR c.name = %s)
+              AND p.uploaded_by IS NOT NULL
+              AND p.uploaded_by != ALL(%s::text[])
+              AND NULLIF(TRIM(COALESCE(u.first_name, '')), '') IS NOT NULL
+            GROUP BY COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by)
+            ORDER BY COUNT(DISTINCT p.id) DESC, uploader ASC;
+        """
+
+        daywise_query = """
+            SELECT
+                (p.created_at AT TIME ZONE 'Asia/Kolkata')::date AS upload_date,
+                COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by) AS uploader,
+                COUNT(DISTINCT p.id) AS prescriptions_count
+            FROM public.prescriptions p
+            LEFT JOIN public.users u
+                ON u.id = p.uploaded_by
+            LEFT JOIN public.centers c
+                ON c.id = p.center_id
+            WHERE p.created_at >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND p.created_at < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND (%s IS NULL OR c.name = %s)
+              AND p.uploaded_by IS NOT NULL
+              AND p.uploaded_by != ALL(%s::text[])
+              AND NULLIF(TRIM(COALESCE(u.first_name, '')), '') IS NOT NULL
+            GROUP BY
+                (p.created_at AT TIME ZONE 'Asia/Kolkata')::date,
+                COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by)
+            ORDER BY
+                (p.created_at AT TIME ZONE 'Asia/Kolkata')::date ASC,
+                uploader ASC;
+        """
+
+        summary_df = pd.read_sql(summary_query, conn,
+                                 params=(start_datetime, end_datetime, center_name, center_name, ADMIN_USER_IDS))
+        daywise_df = pd.read_sql(daywise_query, conn,
+                                 params=(start_datetime, end_datetime, center_name, center_name, ADMIN_USER_IDS))
+        return summary_df, daywise_df
+
+    except Exception as e:
+        print(f"Error fetching manual uploader data: {e}")
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+def fetch_manual_prescription_count(start_date, end_date, center_name=None):
+    """Same as fetch_daily_prescription_count but excludes uploads made by admin user IDs."""
+    conn = None
+    try:
+        conn = get_db_connection()
+
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
+
+        query = """
+            SELECT
+                (p.created_at AT TIME ZONE 'Asia/Kolkata')::date
+                    AS prescription_date,
+                COUNT(DISTINCT p.id) AS unique_count
+            FROM public.prescriptions p
+            LEFT JOIN public.centers c
+                ON c.id = p.center_id
+            WHERE p.created_at >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND p.created_at < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+              AND (%s IS NULL OR c.name = %s)
+              AND p.uploaded_by IS NOT NULL
+              AND p.uploaded_by != ALL(%s::text[])
+            GROUP BY (p.created_at AT TIME ZONE 'Asia/Kolkata')::date
+            ORDER BY (p.created_at AT TIME ZONE 'Asia/Kolkata')::date ASC;
+        """
+
+        df = pd.read_sql(
+            query,
+            conn,
+            params=(start_datetime, end_datetime, center_name, center_name, ADMIN_USER_IDS)
+        )
+        return df
+
+    except Exception as e:
+        print(f"Error fetching manual prescription data: {e}")
+        raise
+    finally:
+        if conn:
+            conn.close()
+
 def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=None):
     """Fetch day-wise workflow prescription buckets for selected IST date range.
 
@@ -301,7 +423,8 @@ def fetch_department_wise_uploads(start_date, end_date, center_name=None):
             conn.close()
 
 def fetch_agent_wise_uploads(start_date, end_date, center_name=None):
-    """Fetch uploader-wise prescription count sorted descending"""
+    """Fetch uploader-wise prescription count (sorted desc) AND the day-wise
+    uploader breakdown. Returns (summary_df, daywise_df)."""
     conn = None
     try:
         conn = get_db_connection()
@@ -320,7 +443,27 @@ def fetch_agent_wise_uploads(start_date, end_date, center_name=None):
             GROUP BY COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by, 'Unknown')
             ORDER BY COUNT(DISTINCT p.id) DESC, uploader ASC;
         """
-        return pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
+        daywise_query = """
+            SELECT
+                DATE(p.created_at) AS upload_date,
+                COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by, 'Unknown') AS uploader,
+                COUNT(DISTINCT p.id) AS prescriptions_count
+            FROM public.prescriptions p
+            LEFT JOIN public.users u
+                ON u.id = p.uploaded_by
+            LEFT JOIN public.centers c
+                ON c.id = p.center_id
+            WHERE DATE(p.created_at) >= %s
+              AND DATE(p.created_at) <= %s
+              AND (%s IS NULL OR c.name = %s)
+            GROUP BY
+                DATE(p.created_at),
+                COALESCE(NULLIF(TRIM(u.first_name), ''), p.uploaded_by, 'Unknown')
+            ORDER BY DATE(p.created_at) ASC, uploader ASC;
+        """
+        summary_df = pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
+        daywise_df = pd.read_sql(daywise_query, conn, params=(start_date, end_date, center_name, center_name))
+        return summary_df, daywise_df
     finally:
         if conn:
             conn.close()
@@ -398,7 +541,8 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
                 'referral',
                 'medication',
                 'procedure',
-                'vaccination'
+                'vaccination',
+                'physiotherapy'
             )
             AND va.workflow_status <> 'not_advised'
 
@@ -447,7 +591,8 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
                 'referral',
                 'medication',
                 'procedure',
-                'vaccination'
+                'vaccination',
+                'physiotherapy'
             )
             ORDER BY
                 b.visit_id,
@@ -559,7 +704,8 @@ def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
                 'referral',
                 'medication',
                 'procedure',
-                'vaccination'
+                'vaccination',
+                'physiotherapy'
             )
             AND va.workflow_status <> 'not_advised'
             AND pv.visit_date >= (
@@ -602,7 +748,8 @@ def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
                 'referral',
                 'medication',
                 'procedure',
-                'vaccination'
+                'vaccination',
+                'physiotherapy'
             )
             ORDER BY
                 b.visit_id,
@@ -809,14 +956,17 @@ def _normalize_department_for_ipd_trend(value):
         return "Orthopaedics"
     if "endocr" in norm:
         return "Endocrinology"
+    # genito-urinary must come before plain urology check
+    if "genito" in norm or "genito urinary" in norm:
+        return "Genito-Urinary Surgery"
+    if "neuro surgery" in norm or "neurosurgery" in norm or "neuro surg" in norm:
+        return "Neurosurgery"
+    if "neuro" in norm:
+        return "Neurology"
     if "uro" in norm:
         return "Urology"
     if "ent" in norm or "oto rhino" in norm or "laryngo" in norm:
         return "ENT"
-    if "neuro surgery" in norm or "neurosurgery" in norm:
-        return "Neurosurgery"
-    if "neuro" in norm:
-        return "Neurology"
     if "ophthal" in norm or "eye" in norm:
         return "Ophthalmology"
     if "derma" in norm or "skin" in norm:
@@ -885,13 +1035,19 @@ def _resolve_engagement_bucket(call_reason, workflow_status, workflow_secondary_
     # Connected calls with non-final reasons are operationally follow-up.
     return "follow_up"
 
-def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_emails=None):
-    """Fetch patient engagement metrics"""
+def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_emails=None, exclude_emails=None, visit_before=None):
+    """Fetch patient engagement metrics.
+
+    visit_before: optional date string/date. When set, only patients whose
+    underlying visit (patient_visits.visit_date) is strictly before this date
+    are included (e.g. '2026-06-01' = visit happened before June).
+    """
     conn = None
     try:
         conn = get_db_connection()
         normalized_user_emails = [str(email).strip().lower() for email in (user_emails or []) if str(email).strip()]
-        
+        normalized_exclude_emails = [str(email).strip().lower() for email in (exclude_emails or []) if str(email).strip()]
+
         # Fetch call history data
         query = """
         SELECT
@@ -902,7 +1058,7 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
             u.email              AS agent_email,
             ch.created_at::date  AS call_date,
             ch.call_status,
-            ch.call_reason,          
+            ch.call_reason,
             ch.meta_data,
             sa.action_id         AS selected_action_id,
             va.action_type,
@@ -913,15 +1069,15 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
             va.workflow_secondary_status,
             va.follow_up_date,
             va.created_at        AS action_created_at
-            
+
         FROM public.call_history ch
-        
+
         LEFT JOIN LATERAL (
             SELECT
                 jsonb_array_elements_text(ch.meta_data->'selected_actions') AS action_id
-        ) sa 
+        ) sa
         ON ch.meta_data ? 'selected_actions'
-        
+
         LEFT JOIN public.visits_actions va
             ON va.id::text = sa.action_id
 
@@ -933,29 +1089,37 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
 
         LEFT JOIN public.centers c
             ON c.id = pr.center_id
-        
+
         LEFT JOIN public.users u
             ON u.id = ch.created_by_id
-        
+
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
           AND (%s IS NULL OR c.name = %s)
           AND (
                 COALESCE(array_length(%s::text[], 1), 0) = 0
                 OR LOWER(COALESCE(u.email, '')) = ANY(%s::text[])
           )
-        
+          AND (
+                COALESCE(array_length(%s::text[], 1), 0) = 0
+                OR LOWER(COALESCE(u.email, '')) != ALL(%s::text[])
+          )
+          AND (%s::date IS NULL OR pv.visit_date < %s::date)
+
         ORDER BY
             ch.patient_id,
             ch.id,
             sa.action_id
         """
-        
+
         df = pd.read_sql(
             query,
             conn,
-            params=(start_date, end_date, center_name, center_name, normalized_user_emails, normalized_user_emails)
+            params=(start_date, end_date, center_name, center_name,
+                    normalized_user_emails, normalized_user_emails,
+                    normalized_exclude_emails, normalized_exclude_emails,
+                    visit_before, visit_before)
         )
-        
+
         # Fetch pending opportunities
         pending_query = """
         SELECT
@@ -974,21 +1138,31 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
             ON pr.id = pv.prescription_id
         LEFT JOIN public.centers c
             ON c.id = pr.center_id
-        WHERE (%s IS NULL OR c.name = %s)
+        WHERE va.workflow_status IN ('new', 'follow_up', 'followup')
+          AND va.workflow_secondary_status NOT IN ('visited', 'booking', 'not_interested', 'done', 'completed')
+          AND (%s IS NULL OR c.name = %s)
           AND (
                 COALESCE(array_length(%s::text[], 1), 0) = 0
                 OR LOWER(COALESCE(u.email, '')) = ANY(%s::text[])
           )
+          AND (
+                COALESCE(array_length(%s::text[], 1), 0) = 0
+                OR LOWER(COALESCE(u.email, '')) != ALL(%s::text[])
+          )
+          AND (%s::date IS NULL OR pv.visit_date < %s::date)
         """
-        
+
         pending_df = pd.read_sql(
             pending_query,
             conn,
-            params=(center_name, center_name, normalized_user_emails, normalized_user_emails)
+            params=(center_name, center_name,
+                    normalized_user_emails, normalized_user_emails,
+                    normalized_exclude_emails, normalized_exclude_emails,
+                    visit_before, visit_before)
         )
-        
+
         return df, pending_df
-        
+
     except Exception as e:
         print(f"Error fetching patient engagement data: {e}")
         raise
@@ -996,15 +1170,35 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_e
         if conn:
             conn.close()
 
-def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=None, user_emails=None):  # noqa: ARG001
+def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=None, user_emails=None, exclude_emails=None, visit_before=None):  # noqa: ARG001
     """
     Fetch top-line patient engagement counts directly from call_history so
     outreach/connected exactly follows DISTINCT patient_id SQL logic.
+
+    visit_before: optional date. When set, restricts to patients whose visit
+    (patient_visits.visit_date) is strictly before this date, joining through
+    the same selected_actions -> visits_actions -> patient_visits chain.
     """
     conn = None
     try:
         conn = get_db_connection()
         normalized_user_emails = [str(email).strip().lower() for email in (user_emails or []) if str(email).strip()]
+        normalized_exclude_emails = [str(email).strip().lower() for email in (exclude_emails or []) if str(email).strip()]
+
+        # When filtering on visit_before, join through to patient_visits so the
+        # topline counts match the detail rows. Otherwise keep the lean query.
+        visit_join = ""
+        visit_filter = ""
+        if visit_before is not None:
+            visit_join = """
+        LEFT JOIN LATERAL (
+            SELECT jsonb_array_elements_text(ch.meta_data->'selected_actions') AS action_id
+        ) sa ON ch.meta_data ? 'selected_actions'
+        LEFT JOIN public.visits_actions va ON va.id::text = sa.action_id
+        LEFT JOIN public.patient_visits pv ON pv.id = va.visit_id
+        """
+            visit_filter = "\n          AND pv.visit_date < %s::date"
+
         query = """
         SELECT
             COUNT(DISTINCT ch.patient_id) AS patients_outreached,
@@ -1022,15 +1216,25 @@ def fetch_patient_engagement_topline_counts(start_date, end_date, center_name=No
             END) AS bookings
         FROM public.call_history ch
         LEFT JOIN public.users u ON u.id = ch.created_by_id
+        """ + visit_join + """
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
           AND (
                 COALESCE(array_length(%s::text[], 1), 0) = 0
                 OR LOWER(COALESCE(u.email, '')) = ANY(%s::text[])
           )
+          AND (
+                COALESCE(array_length(%s::text[], 1), 0) = 0
+                OR LOWER(COALESCE(u.email, '')) != ALL(%s::text[])
+          )""" + visit_filter + """
         """
 
+        params = [start_date, end_date, normalized_user_emails, normalized_user_emails,
+                  normalized_exclude_emails, normalized_exclude_emails]
+        if visit_before is not None:
+            params.append(visit_before)
+
         cur = conn.cursor()
-        cur.execute(query, (start_date, end_date, normalized_user_emails, normalized_user_emails))
+        cur.execute(query, tuple(params))
         row = cur.fetchone() or (0, 0, 0, 0)
         return {
             'patients_outreached': int(row[0] or 0),
@@ -1065,7 +1269,7 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date, t
     )
 
     # Action types to analyze (all actionables present in patient engagement data)
-    preferred_order = ['ip_admission', 'vaccination', 'radiology_test', 'lab_test', 'follow_up', 'obstetrics']
+    preferred_order = ['ip_admission', 'vaccination', 'radiology_test', 'lab_test', 'follow_up', 'obstetrics', 'procedure', 'physiotherapy']
     present_actions = [a for a in df['action_type'].dropna().unique().tolist() if a]
     remaining_actions = sorted([a for a in present_actions if a not in preferred_order])
     action_keys = [a for a in preferred_order if a in present_actions] + remaining_actions
@@ -1076,7 +1280,9 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date, t
         'radiology_test': 'Radiology',
         'lab_test': 'Lab Test',
         'follow_up': 'Follow Up',
-        'obstetrics': 'Obstetrics'
+        'obstetrics': 'Obstetrics',
+        'procedure': 'Procedure',
+        'physiotherapy': 'Physiotherapy'
     }
 
     def format_action_name(action_key):
@@ -1143,21 +1349,28 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date, t
         connected_action_df['workflow_status_norm'] = connected_action_df['workflow_status'].apply(_normalize_call_reason)
         connected_action_df['workflow_secondary_status_norm'] = connected_action_df['workflow_secondary_status'].apply(_normalize_call_reason)
 
-        completed = int(
-            connected_action_df[connected_action_df['workflow_status_norm'] == 'visited']['patient_id'].nunique()
+        completed_patients = set(
+            connected_action_df[connected_action_df['workflow_status_norm'] == 'visited']['patient_id'].dropna().unique().tolist()
         )
-        bookings = int(
-            connected_action_df[connected_action_df['workflow_status_norm'] == 'booking']['patient_id'].nunique()
+        booking_patients = set(
+            connected_action_df[connected_action_df['workflow_status_norm'] == 'booking']['patient_id'].dropna().unique().tolist()
         )
-        follow_up = int(
-            connected_action_df[connected_action_df['workflow_status_norm'] == 'follow_up']['patient_id'].nunique()
-        )
-        not_interested = int(
+        not_interested_patients = set(
             connected_action_df[
                 (connected_action_df['workflow_status_norm'] == 'not_interested') |
                 (connected_action_df['workflow_secondary_status_norm'] == 'not_interested')
-            ]['patient_id'].nunique()
+            ]['patient_id'].dropna().unique().tolist()
         )
+        all_connected_patients = set(
+            connected_action_df['patient_id'].dropna().unique().tolist()
+        )
+        # Follow Up = all connected minus visited, booking, not_interested
+        follow_up_patients = all_connected_patients - completed_patients - booking_patients - not_interested_patients
+
+        completed = int(len(completed_patients))
+        bookings = int(len(booking_patients))
+        not_interested = int(len(not_interested_patients))
+        follow_up = int(len(follow_up_patients))
         
         # Care Impact Rate
         care_impact_rate = ((completed + bookings) / unique_connected * 100) if unique_connected > 0 else 0
@@ -1406,6 +1619,219 @@ def create_workflow_prescription_trend_sheet(wb, df):
     bar += line
     ws.add_chart(bar, "H3")
 
+def create_manual_prescription_trend_sheet(wb, df, start_date, end_date):
+    """Create Manual Prescription Upload sheet — same layout as Prescription Trend but excludes admin uploads."""
+    ws = wb.create_sheet("Manual Prescription Upload")
+
+    ws.merge_cells('A1:B1')
+    title_cell = ws['A1']
+    title_cell.value = "Manual Prescription Upload Trend"
+    title_cell.font = Font(name='Calibri', size=16, bold=True, color='000000')
+    title_cell.alignment = Alignment(horizontal='center', vertical='center')
+    ws.row_dimensions[1].height = 30
+
+    ws.row_dimensions[2].height = 10
+
+    ws['A3'] = 'Date'
+    ws['B3'] = 'Prescriptions'
+
+    for col in ['A3', 'B3']:
+        apply_cell_style(ws[col], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    row = 4
+    for _, data_row in df.iterrows():
+        date_val = pd.to_datetime(data_row['prescription_date'])
+
+        ws[f'A{row}'] = date_val.strftime('%d %b')
+        apply_cell_style(ws[f'A{row}'], align_h='center')
+
+        ws[f'B{row}'] = int(data_row['unique_count'])
+        apply_cell_style(ws[f'B{row}'], align_h='center')
+
+        row += 1
+
+    ws.column_dimensions['A'].width = 15
+    ws.column_dimensions['B'].width = 20
+
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.chart.trendline import Trendline
+    from openpyxl.chart.shapes import GraphicalProperties
+    from openpyxl.drawing.line import LineProperties
+
+    chart = BarChart()
+    chart.type = "col"
+    chart.style = 10
+    chart.title = None
+    chart.y_axis.title = 'Prescriptions'
+    chart.x_axis.title = 'Date'
+    chart.height = 10
+    chart.width = 25
+    chart.legend = None
+
+    data = Reference(ws, min_col=2, min_row=3, max_row=row - 1, max_col=2)
+    cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
+
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(cats)
+
+    if chart.series:
+        s = chart.series[0]
+        s.graphicalProperties.solidFill = COLORS['dark_blue']
+
+        s.dLbls = DataLabelList()
+        s.dLbls.showVal = True
+        s.dLbls.showCatName = False
+        s.dLbls.showSerName = False
+        s.dLbls.showPercent = False
+        s.dLbls.showLegendKey = False
+        s.dLbls.position = 'outEnd'
+
+        tline = Trendline(trendlineType='linear')
+        tline.spPr = GraphicalProperties(ln=LineProperties(solidFill="D3D3D3", w=25400))
+        tline.dispRSqr = False
+        tline.dispEq = False
+        s.trendline = tline
+
+    ws.add_chart(chart, "D3")
+
+    print("Sheet: Manual Prescription Upload created")
+
+def render_uploader_daywise_table(ws, daywise_df, start_row, start_date, end_date):
+    """Render the uploader-wise day-wise prescription table on `ws` starting at
+    `start_row`. Rows = uploaders (sorted by total desc), columns = dates,
+    trailing Total column + Grand Total row. Returns the next free row index.
+
+    `daywise_df` must have columns: upload_date, uploader, prescriptions_count.
+    Used by both the Manual Upload and the Uploader Wise sheets so the layout
+    stays identical."""
+    row = start_row
+
+    if daywise_df is None or daywise_df.empty:
+        ws.cell(row=row, column=1, value='No day-wise data available.')
+        apply_cell_style(ws.cell(row=row, column=1), align_h='left')
+        return row + 1
+
+    daywise_df = daywise_df.copy()
+    daywise_df['upload_date'] = pd.to_datetime(daywise_df['upload_date'])
+    dates = sorted(daywise_df['upload_date'].unique().tolist())
+
+    # Pivot: rows = uploaders, columns = dates
+    pivot = daywise_df.pivot_table(
+        index='uploader', columns='upload_date',
+        values='prescriptions_count', aggfunc='sum', fill_value=0
+    ).reindex(columns=dates, fill_value=0)
+
+    # Row totals per uploader, then sort uploaders by total descending
+    pivot['__total__'] = pivot[dates].sum(axis=1)
+    pivot = pivot.sort_values('__total__', ascending=False)
+    uploaders = pivot.index.tolist()
+
+    # ── Title bar ────────────────────────────────────────────────────────────
+    total_pivot_cols = 1 + len(dates) + 1  # Uploader + dates + Total
+    last_col = get_column_letter(total_pivot_cols)
+    ws.merge_cells(f'A{row}:{last_col}{row}')
+    ws[f'A{row}'] = (
+        f"Uploader-wise Day-wise Prescription Count  |  "
+        f"{start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')}"
+    )
+    apply_cell_style(ws[f'A{row}'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    ws.row_dimensions[row].height = 25
+    row += 1
+
+    # Header row: Uploader | date1 | date2 | ... | Total
+    ws.cell(row=row, column=1, value='Uploader')
+    apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    for col_idx, date in enumerate(dates, start=2):
+        ws.cell(row=row, column=col_idx, value=pd.Timestamp(date).strftime('%d-%b'))
+        apply_cell_style(ws.cell(row=row, column=col_idx), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    total_col_idx = 2 + len(dates)
+    ws.cell(row=row, column=total_col_idx, value='Total')
+    apply_cell_style(ws.cell(row=row, column=total_col_idx), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    row += 1
+
+    # Data rows: one row per uploader
+    col_totals = {pd.Timestamp(d): 0 for d in dates}
+    for uploader in uploaders:
+        ws.cell(row=row, column=1, value=str(uploader))
+        apply_cell_style(ws.cell(row=row, column=1), align_h='center')
+        row_total = 0
+        for col_idx, date in enumerate(dates, start=2):
+            val = int(pivot.loc[uploader, date])
+            # Show a dash for zero, mirroring the reference layout
+            ws.cell(row=row, column=col_idx, value=val if val else '-')
+            apply_cell_style(ws.cell(row=row, column=col_idx), align_h='center')
+            col_totals[pd.Timestamp(date)] += val
+            row_total += val
+        ws.cell(row=row, column=total_col_idx, value=row_total)
+        apply_cell_style(ws.cell(row=row, column=total_col_idx), bg_color=COLORS['light_blue'], bold=True, align_h='center')
+        row += 1
+
+    # Grand total row
+    ws.cell(row=row, column=1, value='Grand Total')
+    apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    grand_total = 0
+    for col_idx, date in enumerate(dates, start=2):
+        ct = col_totals[pd.Timestamp(date)]
+        ws.cell(row=row, column=col_idx, value=ct)
+        apply_cell_style(ws.cell(row=row, column=col_idx), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+        grand_total += ct
+    ws.cell(row=row, column=total_col_idx, value=grand_total)
+    apply_cell_style(ws.cell(row=row, column=total_col_idx), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    row += 1
+
+    # Column widths (don't shrink A below what the summary table may need)
+    ws.column_dimensions['A'].width = max(ws.column_dimensions['A'].width or 0, 24)
+    ws.column_dimensions[get_column_letter(total_pivot_cols)].width = 12
+    for col_idx in range(2, total_pivot_cols):
+        ws.column_dimensions[get_column_letter(col_idx)].width = 11
+
+    return row
+
+def create_manual_uploader_sheet(wb, summary_df, daywise_df, start_date, end_date):
+    """Sheet: uploader-wise summary table + day-wise uploader pivot, both excluding admin uploads."""
+    ws = wb.create_sheet("Manual Upload - Uploader Wise")
+
+    # ── Section 1: Summary header ────────────────────────────────────────────
+    ws.merge_cells('A1:C1')
+    ws['A1'] = f"Manual Prescription Upload – Uploader Wise ({start_date.strftime('%d-%b-%Y')} to {end_date.strftime('%d-%b-%Y')})"
+    apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    ws.row_dimensions[1].height = 25
+
+    ws['A2'] = 'Uploader'
+    ws['B2'] = 'Count'
+    ws['C2'] = 'Distribution'
+    for col in ['A2', 'B2', 'C2']:
+        apply_cell_style(ws[col], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    total = int(summary_df['prescriptions_count'].sum()) if not summary_df.empty else 0
+
+    row = 3
+    for _, r in summary_df.iterrows():
+        count = int(r['prescriptions_count'])
+        dist = int((count / total * 100) + 0.5) if total else 0
+        ws[f'A{row}'] = str(r['uploader'])
+        ws[f'B{row}'] = count
+        ws[f'C{row}'] = f"{dist}%"
+        apply_cell_style(ws[f'A{row}'], align_h='left')
+        apply_cell_style(ws[f'B{row}'], align_h='center')
+        apply_cell_style(ws[f'C{row}'], align_h='center')
+        row += 1
+
+    # Grand total row
+    ws[f'A{row}'] = 'Grand Total'
+    ws[f'B{row}'] = total
+    ws[f'C{row}'] = '100%'
+    for col in ['A', 'B', 'C']:
+        apply_cell_style(ws[f'{col}{row}'], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    row += 1
+
+    # ── Section 2: Day-wise uploader table ───────────────────────────────────
+    row += 1  # blank spacer row
+    render_uploader_daywise_table(ws, daywise_df, row, start_date, end_date)
+
+    print("Sheet: Manual Upload - Uploader Wise created")
+
 def create_opportunities_sheet(wb, df, end_date, total_prescriptions):
     """Create Sheet 2: Opportunities Captured (using total_prescriptions)"""
     
@@ -1437,7 +1863,8 @@ def create_opportunities_sheet(wb, df, end_date, total_prescriptions):
         'referral': 'Referral',
         'medication': 'Medication',
         'procedure': 'Procedure',
-        'vaccination': 'Vaccination'
+        'vaccination': 'Vaccination',
+        'physiotherapy': 'Physiotherapy'
     }
     
     # Data rows
@@ -1571,6 +1998,7 @@ def create_opportunities_captured_detail_sheet(wb, detail_df, end_date, total_pr
     # Remaining actionables
     remaining = [
         ('Procedure', task_counts.get('procedure', 0)),
+        ('Physiotherapy', task_counts.get('physiotherapy', 0)),
         ('Vaccination', task_counts.get('vaccination', 0)),
         ('Follow Up', task_counts.get('follow_up', 0)),
         ('Radiology', task_counts.get('radiology_test', 0)),
@@ -1889,8 +2317,13 @@ def create_ipd_admission_impact_sheet(wb, detail_df, start_date, end_date):
 
     print("Sheet: Admission Impact P1 created")
 
-def create_generic_distribution_sheet(wb, sheet_name, title, header1, rows, total):
-    """Generic 3-column distribution table: label/count/distribution"""
+def create_generic_distribution_sheet(wb, sheet_name, title, header1, rows, total,
+                                       daywise_df=None, start_date=None, end_date=None):
+    """Generic 3-column distribution table: label/count/distribution.
+
+    If `daywise_df` (cols: upload_date, uploader, prescriptions_count) plus
+    `start_date`/`end_date` are supplied, the uploader-wise day-wise table is
+    appended below the summary, identical to the Manual Upload sheet."""
     ws = wb.create_sheet(sheet_name)
     ws.merge_cells('A1:C1')
     ws['A1'] = title
@@ -1918,10 +2351,16 @@ def create_generic_distribution_sheet(wb, sheet_name, title, header1, rows, tota
     ws[f'C{row}'] = '100%'
     for col in ['A', 'B', 'C']:
         apply_cell_style(ws[f'{col}{row}'], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+    row += 1
 
     ws.column_dimensions['A'].width = 32
     ws.column_dimensions['B'].width = 20
     ws.column_dimensions['C'].width = 16
+
+    # ── Optional Section 2: day-wise uploader table ──────────────────────────
+    if daywise_df is not None and start_date is not None and end_date is not None:
+        row += 1  # blank spacer row
+        render_uploader_daywise_table(ws, daywise_df, row, start_date, end_date)
 
 def prepare_agent_summary(engagement_df):
     if engagement_df.empty:
@@ -2014,12 +2453,13 @@ def _build_agent_wise_metrics(engagement_df):
 
         visited_set = set(connected_a_df.loc[connected_a_df['workflow_status_norm'] == 'visited', 'patient_id'].dropna().unique().tolist())
         booking_set = set(connected_a_df.loc[connected_a_df['workflow_status_norm'] == 'booking', 'patient_id'].dropna().unique().tolist())
-        follow_up_set = set(connected_a_df.loc[connected_a_df['workflow_status_norm'] == 'follow_up', 'patient_id'].dropna().unique().tolist())
         not_interested_set = set(connected_a_df.loc[
             (connected_a_df['workflow_status_norm'] == 'not_interested') |
             (connected_a_df['workflow_secondary_status_norm'] == 'not_interested'),
             'patient_id'
         ].dropna().unique().tolist())
+        # Follow Up = all connected minus visited, booking, not_interested
+        follow_up_set = a_connected - visited_set - booking_set - not_interested_set
 
         latest_a = _build_latest_patient_scope(a_df, ['patient_id'])[['patient_id', 'agent']]\
             .drop_duplicates(subset=['patient_id'])
@@ -2079,13 +2519,54 @@ def _build_agent_wise_metrics(engagement_df):
             'actions': action_metrics
         }
 
+    # --- Global totals using COUNT(DISTINCT patient_id) across all counsellors -
+    total_outreach = len(global_outreach_patients)
+    total_connected = len(global_connected_patients)
+    total_not_connected = max(0, total_outreach - total_connected)
+    total_actions = {}
+    for action_name in action_order:
+        pa = per_action[action_name]
+        a_out = len(pa['outreach'])
+        a_conn = len(pa['connected'])
+        a_not_conn = max(0, a_out - a_conn)
+        a_completed = len(pa['visited'])
+        a_bookings = len(pa['booking'])
+        a_follow_up = len(pa['follow_up'])
+        a_not_interested = len(pa['not_interested'])
+        total_actions[action_name] = {
+            'outreach': a_out,
+            'connected': a_conn,
+            'not_connected': a_not_conn,
+            'connected_pct': _safe_pct(a_conn, a_out),
+            'not_connected_pct': _safe_pct(a_not_conn, a_out),
+            'completed': a_completed,
+            'bookings': a_bookings,
+            'care_impact_rate': _safe_pct(a_completed + a_bookings, a_conn),
+            'follow_up': a_follow_up,
+            'not_interested': a_not_interested
+        }
+
+    metrics_by_agent['__total__'] = {
+        'outreach': total_outreach,
+        'connected': total_connected,
+        'not_connected': total_not_connected,
+        'connected_pct': _safe_pct(total_connected, total_outreach),
+        'not_connected_pct': _safe_pct(total_not_connected, total_outreach),
+        'actions': total_actions
+    }
+
     return metrics_by_agent
 
 def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
     ws = wb.create_sheet("Agent Performance")
     agent_metrics = _build_agent_wise_metrics(engagement_df)
+
+    # Separate the global total entry from per-agent entries
+    total_metrics = agent_metrics.pop('__total__', None)
     agents = list(agent_metrics.keys())
-    total_cols = 2 + (len(agents) * 3)
+
+    # Each counsellor occupies 3 cols; Total occupies 1 col at the end
+    total_cols = 2 + (len(agents) * 3) + (1 if total_metrics else 0)
 
     if not agents:
         ws['A1'] = f"Patient Engagement Performance (counsellor-wise) ({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')})"
@@ -2100,6 +2581,7 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
     ws['A1'] = f"Patient Engagement Performance (counsellor-wise) ({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')})"
     apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
 
+    # Row 2: Counsellor header row
     row = 2
     ws['A2'] = 'Counsellor'
     apply_cell_style(ws['A2'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
@@ -2111,7 +2593,11 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
         apply_cell_style(ws.cell(row=row, column=col + 1), bg_color=COLORS['dark_blue'])
         apply_cell_style(ws.cell(row=row, column=col + 2), bg_color=COLORS['dark_blue'])
         col += 3
+    if total_metrics:
+        ws.cell(row=row, column=col).value = 'Total'
+        apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
 
+    # Row 3: Unique Patients Outreached
     row = 3
     ws['A3'] = 'Unique Patients Outreached'
     apply_cell_style(ws['A3'], align_h='center', bold=True)
@@ -2124,7 +2610,11 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
         apply_cell_style(ws.cell(row=row, column=col + 1))
         apply_cell_style(ws.cell(row=row, column=col + 2))
         col += 3
+    if total_metrics:
+        ws.cell(row=row, column=col).value = total_metrics['outreach']
+        apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
 
+    # Row 4: Unique Patients Educated (Connected)
     row = 4
     ws['A4'] = 'Unique Patients Educated\n(Connected)'
     apply_cell_style(ws['A4'], bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
@@ -2137,7 +2627,11 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
         apply_cell_style(ws.cell(row=row, column=col + 1), bg_color=COLORS['light_blue_2'])
         apply_cell_style(ws.cell(row=row, column=col + 2), bg_color=COLORS['light_blue_2'])
         col += 3
+    if total_metrics:
+        ws.cell(row=row, column=col).value = f"{total_metrics['connected']} ({total_metrics['connected_pct']}%)"
+        apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
 
+    # Row 5: Not Connected
     row = 5
     ws['A5'] = 'Not Connected'
     apply_cell_style(ws['A5'], bg_color=COLORS['peach'], align_h='center', bold=True)
@@ -2150,7 +2644,11 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
         apply_cell_style(ws.cell(row=row, column=col + 1), bg_color=COLORS['peach'])
         apply_cell_style(ws.cell(row=row, column=col + 2), bg_color=COLORS['peach'])
         col += 3
+    if total_metrics:
+        ws.cell(row=row, column=col).value = f"{total_metrics['not_connected']} ({total_metrics['not_connected_pct']}%)"
+        apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['peach'], align_h='center', bold=True)
 
+    # Row 6: Action Type header
     row = 6
     ws['A6'] = 'Action Type'
     apply_cell_style(ws['A6'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
@@ -2160,7 +2658,13 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
             ws.cell(row=row, column=col).value = action
             apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
             col += 1
+    if total_metrics:
+        for action in action_order:
+            ws.cell(row=row, column=col).value = action
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+            col += 1
 
+    # Row 7: Unique Patients Outreached by Actionable
     row = 7
     ws['A7'] = 'Unique Patients Outreached\nby Actionable'
     apply_cell_style(ws['A7'], align_h='center', bold=True)
@@ -2170,7 +2674,13 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
             ws.cell(row=row, column=col).value = agent_metrics[agent]['actions'][action]['outreach']
             apply_cell_style(ws.cell(row=row, column=col), align_h='center', bold=True)
             col += 1
+    if total_metrics:
+        for action in action_order:
+            ws.cell(row=row, column=col).value = total_metrics['actions'][action]['outreach']
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
+            col += 1
 
+    # Row 8: Unique Patients Educated (Connected) by Actionable
     row = 8
     ws['A8'] = 'Unique Patients Educated\n(Connected)\nby Actionable'
     apply_cell_style(ws['A8'], bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
@@ -2181,7 +2691,14 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
             ws.cell(row=row, column=col).value = f"{am['connected']} ({am['connected_pct']}%)"
             apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
             col += 1
+    if total_metrics:
+        for action in action_order:
+            am = total_metrics['actions'][action]
+            ws.cell(row=row, column=col).value = f"{am['connected']} ({am['connected_pct']}%)"
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
+            col += 1
 
+    # Row 9: Not Connected by Actionable
     row = 9
     ws['A9'] = 'Not Connected'
     apply_cell_style(ws['A9'], bg_color=COLORS['peach'], align_h='center', bold=True)
@@ -2192,8 +2709,14 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
             ws.cell(row=row, column=col).value = f"{am['not_connected']} ({am['not_connected_pct']}%)"
             apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['peach'], align_h='center', bold=True)
             col += 1
+    if total_metrics:
+        for action in action_order:
+            am = total_metrics['actions'][action]
+            ws.cell(row=row, column=col).value = f"{am['not_connected']} ({am['not_connected_pct']}%)"
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['peach'], align_h='center', bold=True)
+            col += 1
 
-    start_row = 10
+    # Rows 10-14: Connected Opportunities breakdown
     ws['A10'] = 'Connected\nOpportunities'
     apply_cell_style(ws['A10'], align_h='center', align_v='center', bold=True)
 
@@ -2219,6 +2742,12 @@ def create_agent_performance_sheet(wb, engagement_df, start_date, end_date):
         for agent in agents:
             for action in action_order:
                 value = agent_metrics[agent]['actions'][action][key]
+                ws.cell(row=r, column=col).value = f"{value}%" if is_pct else value
+                apply_cell_style(ws.cell(row=r, column=col), bg_color=color, font_color=font_color, align_h='center', bold=is_pct)
+                col += 1
+        if total_metrics:
+            for action in action_order:
+                value = total_metrics['actions'][action][key]
                 ws.cell(row=r, column=col).value = f"{value}%" if is_pct else value
                 apply_cell_style(ws.cell(row=r, column=col), bg_color=color, font_color=font_color, align_h='center', bold=is_pct)
                 col += 1
@@ -2455,6 +2984,143 @@ def create_department_ipd_advised_trend_sheet(wb, dept_df):
     bar += line
     ws.add_chart(bar, "G3")
 
+def fetch_not_interested_patients(start_date, end_date, center_name=None):
+    """Fetch unique patients marked not_interested in the date range.
+
+    Source of truth is call_history (call_reason = 'not_interested').
+    One row per unique patient — picks the latest NI call for that patient
+    to determine agent name and remarks. Doctor / department come from the
+    most recent patient_visit for that patient (center-filtered).
+    """
+    conn = None
+    try:
+        conn = get_db_connection()
+        query = """
+        WITH ni_calls AS (
+            SELECT
+                ch.id              AS call_history_id,
+                ch.patient_id,
+                ch.created_by_id,
+                ch.remarks,
+                ch.meta_data,
+                ch.created_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY ch.patient_id
+                    ORDER BY ch.created_at DESC
+                ) AS rn
+            FROM public.call_history ch
+            WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
+              AND ch.call_reason = 'not_interested'
+        ),
+        latest_ni AS (
+            SELECT call_history_id, patient_id, created_by_id, remarks, meta_data
+            FROM ni_calls
+            WHERE rn = 1
+        )
+        SELECT
+            p.client_uhid                                                AS uhid,
+            p.name                                                       AS patient_name,
+            COALESCE(NULLIF(TRIM(pv2.doctor_name), ''), '')              AS doctor,
+            COALESCE(NULLIF(TRIM(pv2.department), ''), '')               AS department,
+            COALESCE(NULLIF(TRIM(u.first_name), ''), u.email, 'Unknown') AS marked_by,
+            COALESCE(ln.remarks, '')                                     AS remarks,
+            COALESCE(act.task_type, '')                                  AS task_type,
+            COALESCE(act.task_title, '')                                 AS task_title,
+            COALESCE(act.task_description, '')                           AS task_description
+        FROM latest_ni ln
+        LEFT JOIN public.patients p
+               ON p.id = ln.patient_id
+        LEFT JOIN public.users u
+               ON u.id = ln.created_by_id
+        LEFT JOIN LATERAL (
+            SELECT pv3.doctor_name, pv3.department
+            FROM public.patient_visits pv3
+            LEFT JOIN public.prescriptions pr3 ON pr3.id = pv3.prescription_id
+            LEFT JOIN public.centers c3        ON c3.id  = pr3.center_id
+            WHERE pv3.patient_id = ln.patient_id
+              AND (%s IS NULL OR c3.name = %s)
+            ORDER BY pv3.visit_date DESC
+            LIMIT 1
+        ) pv2 ON true
+        LEFT JOIN LATERAL (
+            -- Task(s) tied to the latest NI call, via meta_data->selected_actions.
+            -- A single call can reference multiple actions; aggregate them so we
+            -- keep one row per patient.
+            SELECT
+                string_agg(DISTINCT NULLIF(TRIM(va.action_type), ''), ', ')  AS task_type,
+                string_agg(DISTINCT NULLIF(TRIM(va.title), ''), ' | ')       AS task_title,
+                string_agg(DISTINCT NULLIF(TRIM(va.description), ''), ' | ') AS task_description
+            FROM jsonb_array_elements_text(ln.meta_data->'selected_actions') AS sa(action_id)
+            JOIN public.visits_actions va
+              ON va.id::text = sa.action_id
+            WHERE ln.meta_data ? 'selected_actions'
+        ) act ON true
+        ORDER BY p.name;
+        """
+        return pd.read_sql(
+            query,
+            conn,
+            params=(start_date, end_date, center_name, center_name)
+        )
+    except Exception as e:
+        print(f"Error fetching not-interested patients: {e}")
+        return pd.DataFrame(columns=['uhid', 'patient_name', 'doctor', 'department',
+                                     'marked_by', 'remarks',
+                                     'task_type', 'task_title', 'task_description'])
+    finally:
+        if conn:
+            conn.close()
+
+
+def create_not_interested_sheet(wb, ni_df, start_date, end_date):
+    """Create a sheet listing all not-interested patients for the date range."""
+    ws = wb.create_sheet("Not Interested Patients")
+
+    ws.merge_cells('A1:I1')
+    ws['A1'] = f"Not Interested Patients ({start_date.strftime('%d-%b-%Y')} to {end_date.strftime('%d-%b-%Y')})"
+    apply_cell_style(ws['A1'], bg_color=COLORS['red'], font_color=COLORS['white'], bold=True, align_h='center')
+    ws.row_dimensions[1].height = 25
+
+    headers = ['UHID', 'Patient Name', 'Doctor', 'Department', 'Marked By (Agent)', 'Remarks',
+               'Task Type', 'Task Title', 'Task Description']
+    col_widths = [18, 28, 28, 28, 22, 40, 22, 30, 45]
+    for idx, (header, width) in enumerate(zip(headers, col_widths), start=1):
+        cell = ws.cell(row=2, column=idx, value=header)
+        apply_cell_style(cell, bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+        ws.column_dimensions[get_column_letter(idx)].width = width
+
+    if ni_df.empty:
+        ws.merge_cells('A3:I3')
+        ws['A3'] = 'No not-interested patients found for selected date range.'
+        apply_cell_style(ws['A3'], align_h='left')
+        print("Sheet: Not Interested Patients created (no data)")
+        return
+
+    for row_idx, (_, r) in enumerate(ni_df.iterrows(), start=3):
+        values = [
+            str(r.get('uhid') or ''),
+            str(r.get('patient_name') or ''),
+            str(r.get('doctor') or ''),
+            str(r.get('department') or ''),
+            str(r.get('marked_by') or ''),
+            str(r.get('remarks') or ''),
+            ', '.join(
+                t.strip().replace('_', ' ').title()
+                for t in str(r.get('task_type') or '').split(',')
+                if t.strip()
+            ),
+            str(r.get('task_title') or ''),
+            str(r.get('task_description') or ''),
+        ]
+        bg = COLORS['light_blue'] if row_idx % 2 == 0 else None
+        for col_idx, value in enumerate(values, start=1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            apply_cell_style(cell, bg_color=bg, align_h='left')
+
+    ws.row_dimensions[2].height = 20
+    print(f"Sheet: Not Interested Patients created ({len(ni_df)} rows)")
+
+
 def create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date):
     """Create week-on-week average attempts/day trend from call history."""
     ws = wb.create_sheet("Weekly Attempts Trend")
@@ -2558,8 +3224,12 @@ def main():
         mtd_start_date = start_date.replace(day=1)
         prescription_df = fetch_daily_prescription_count(mtd_start_date, end_date, center_name)
         workflow_trend_df = fetch_daily_workflow_prescription_trend(start_date, end_date, center_name)
+        manual_prescription_df = fetch_manual_prescription_count(mtd_start_date, end_date, center_name)
+        manual_uploader_summary_df, manual_uploader_daywise_df = fetch_manual_uploader_wise(start_date, end_date, center_name)
         print(f"   Found {len(prescription_df)} days of prescription data (from {mtd_start_date.strftime('%d-%b')})")
         print(f"   Found {len(workflow_trend_df)} days of workflow trend data")
+        print(f"   Found {len(manual_prescription_df)} days of manual prescription data (admin excluded)")
+        print(f"   Found {len(manual_uploader_summary_df)} uploaders for manual uploader summary")
         
         # 2. Fetch Opportunities Count
         print("\n2. Fetching opportunities data...")
@@ -2567,7 +3237,7 @@ def main():
         opportunities_detail_df = fetch_opportunities_detail_rows(start_date, end_date, center_name)
         total_prescriptions = fetch_total_prescription_count(start_date, end_date, center_name)
         department_df = fetch_department_wise_uploads(start_date, end_date, center_name)
-        uploader_df = fetch_agent_wise_uploads(start_date, end_date, center_name)
+        uploader_df, uploader_daywise_df = fetch_agent_wise_uploads(start_date, end_date, center_name)
         print(f"   Found {len(opportunities_df)} opportunity types")
         print(f"   Total Prescriptions for Period: {total_prescriptions}")
         
@@ -2575,26 +3245,39 @@ def main():
         print("\n3. Fetching patient engagement data...")
         engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date, center_name)
         engagement_topline_counts = fetch_patient_engagement_topline_counts(start_date, end_date, center_name)
-        combined_patient_engagement_emails = [
-            'chary@kalaam.com',
-            'mounica@kalaam.com',
-            'sravan@kalaam.com',
-            'poornima@kalaam.com',
-        ]
-        combined_engagement_df, combined_pending_df = fetch_patient_engagement_data(
+        excl_admin_emails = ['admin@kalaam.com']
+        excl_admin_engagement_df, excl_admin_pending_df = fetch_patient_engagement_data(
             start_date,
             end_date,
             center_name,
-            user_emails=combined_patient_engagement_emails
+            exclude_emails=excl_admin_emails
         )
-        combined_engagement_topline_counts = fetch_patient_engagement_topline_counts(
+        excl_admin_topline_counts = fetch_patient_engagement_topline_counts(
             start_date,
             end_date,
             center_name,
-            user_emails=combined_patient_engagement_emails
+            exclude_emails=excl_admin_emails
+        )
+        # Old-visit cohort: patients whose visit happened before June 2026,
+        # engaged within the report range, admin excluded.
+        OLD_VISIT_CUTOFF = '2026-06-01'
+        old_visit_engagement_df, old_visit_pending_df = fetch_patient_engagement_data(
+            start_date,
+            end_date,
+            center_name,
+            exclude_emails=excl_admin_emails,
+            visit_before=OLD_VISIT_CUTOFF
+        )
+        old_visit_topline_counts = fetch_patient_engagement_topline_counts(
+            start_date,
+            end_date,
+            center_name,
+            exclude_emails=excl_admin_emails,
+            visit_before=OLD_VISIT_CUTOFF
         )
         print(f"   Found {len(engagement_df)} engagement records")
-        print(f"   Found {len(combined_engagement_df)} engagement records for selected combined users")
+        print(f"   Found {len(excl_admin_engagement_df)} engagement records (admin excluded)")
+        print(f"   Found {len(old_visit_engagement_df)} engagement records (visit < {OLD_VISIT_CUTOFF}, admin excluded)")
         print(
             f"   Topline (SQL distinct): outreach={engagement_topline_counts['patients_outreached']}, "
             f"connected={engagement_topline_counts['connected']}, "
@@ -2609,14 +3292,21 @@ def main():
         print("\n5. Fetching department-wise advised counts...")
         department_ipd_df = fetch_department_ipd_advised_counts(start_date, end_date, center_name)
         print(f"   Found {len(department_ipd_df)} departments for advised trend")
+
+        print("\n6. Fetching not-interested patients...")
+        not_interested_df = fetch_not_interested_patients(start_date, end_date, center_name)
+        print(f"   Found {len(not_interested_df)} not-interested patients")
         
         # Calculate patient engagement metrics
         print("\nCalculating patient engagement metrics...")
         metrics, action_metrics, connected_pct, not_connected_pct, action_names = calculate_patient_engagement_metrics(
             engagement_df, pending_df, start_date, end_date, topline_counts=engagement_topline_counts
         )
-        combined_metrics, combined_action_metrics, combined_connected_pct, combined_not_connected_pct, combined_action_names = calculate_patient_engagement_metrics(
-            combined_engagement_df, combined_pending_df, start_date, end_date, topline_counts=combined_engagement_topline_counts
+        excl_admin_metrics, excl_admin_action_metrics, excl_admin_connected_pct, excl_admin_not_connected_pct, excl_admin_action_names = calculate_patient_engagement_metrics(
+            excl_admin_engagement_df, excl_admin_pending_df, start_date, end_date, topline_counts=excl_admin_topline_counts
+        )
+        old_visit_metrics, old_visit_action_metrics, old_visit_connected_pct, old_visit_not_connected_pct, old_visit_action_names = calculate_patient_engagement_metrics(
+            old_visit_engagement_df, old_visit_pending_df, start_date, end_date, topline_counts=old_visit_topline_counts
         )
         print("   Metrics calculated")
         
@@ -2631,13 +3321,23 @@ def main():
         # Create sheets
         create_prescription_trend_sheet(wb, prescription_df, mtd_start_date, end_date)
         create_workflow_prescription_trend_sheet(wb, workflow_trend_df)
+        create_manual_prescription_trend_sheet(wb, manual_prescription_df, mtd_start_date, end_date)
+        create_manual_uploader_sheet(wb, manual_uploader_summary_df, manual_uploader_daywise_df, start_date, end_date)
+        dept_normalized = department_df.copy()
+        dept_normalized['department'] = dept_normalized['department'].apply(
+            lambda v: _normalize_department_for_ipd_trend(v) if pd.notna(v) else "(Blank)"
+        )
+        dept_normalized = (
+            dept_normalized.groupby('department', as_index=False)['prescriptions_count']
+            .sum()
+            .sort_values('prescriptions_count', ascending=False)
+        )
         create_generic_distribution_sheet(
             wb,
             "Department Trend",
             f"Prescription Upload Trend : {end_date.strftime('%d/%m/%Y')}    Total : {total_prescriptions}",
             "Department",
-            [((str(r['department']).strip() if pd.notna(r['department']) else "(Blank)"), int(r['prescriptions_count']))
-             for _, r in department_df.iterrows()],
+            [(str(r['department']), int(r['prescriptions_count'])) for _, r in dept_normalized.iterrows()],
             total_prescriptions
         )
         create_opportunities_sheet(wb, opportunities_df, end_date, total_prescriptions)
@@ -2645,14 +3345,25 @@ def main():
         create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date, action_names)
         create_patient_engagement_sheet(
             wb,
-            combined_metrics,
-            combined_action_metrics,
-            combined_connected_pct,
-            combined_not_connected_pct,
+            excl_admin_metrics,
+            excl_admin_action_metrics,
+            excl_admin_connected_pct,
+            excl_admin_not_connected_pct,
             end_date,
-            combined_action_names,
-            sheet_name="Patient Engagement Combined",
-            title_prefix="Patient Engagement Performance"
+            excl_admin_action_names,
+            sheet_name="Excl Admin Patient Engagement",
+            title_prefix="Excluded Admin Patient Engagement Performance"
+        )
+        create_patient_engagement_sheet(
+            wb,
+            old_visit_metrics,
+            old_visit_action_metrics,
+            old_visit_connected_pct,
+            old_visit_not_connected_pct,
+            end_date,
+            old_visit_action_names,
+            sheet_name="Old Visit Patient Engagement",
+            title_prefix="Patient Engagement Performance (Visit before June 2026, Excl Admin)"
         )
         create_patient_engagement_sheet(
             wb,
@@ -2673,13 +3384,17 @@ def main():
             "Uploader Performance",
             "Uploader",
             [(str(r['uploader']), int(r['prescriptions_count'])) for _, r in uploader_df.iterrows()],
-            total_prescriptions
+            total_prescriptions,
+            daywise_df=uploader_daywise_df,
+            start_date=start_date,
+            end_date=end_date
         )
         create_avg_outreach_sheet(wb, engagement_df)
         create_ipd_advised_weekly_trend_sheet(wb, ipd_daily_df, start_date, end_date)
         create_department_ipd_advised_trend_sheet(wb, department_ipd_df)
         create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date)
-        
+        create_not_interested_sheet(wb, not_interested_df, start_date, end_date)
+
         # Save workbook with retry logic
         filename = f"Daily_Analytics_Report_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}.xlsx"
         filepath = os.path.join(os.getcwd(), filename)

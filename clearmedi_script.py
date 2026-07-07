@@ -148,6 +148,72 @@ def compute_block(df: pd.DataFrame, centers: list, start_date, end_date, month_n
     out['Total'] = compute_center_metrics(df, None, start_date, end_date, month_num, year)
     return cols, out
 
+
+def get_pending_opportunities(db, end_date=None):
+    """
+    Return total pending opportunities per center per journey (as of end_date).
+
+    Counts patients where is_active=True and:
+      - status='New', secondary_status='New'                              (no date filter)
+      - status='Follow Up'   with follow_up.follow_up_date <= end_date   (due on/before end date)
+      - status='Appointment' with follow_up.follow_up_date <= end_date   (due on/before end date)
+
+    end_date: datetime or date. Defaults to today.
+    Returns: {journey: {center: count, ..., 'Total': count}}
+    """
+    if end_date is None:
+        end_date = datetime.today()
+    if not isinstance(end_date, datetime):
+        end_date = datetime.combine(end_date, datetime.max.time())
+
+    result = {}
+    for journey in ['camp', 'ip']:
+        center_counts = {}
+        query = {
+            'journey': journey,
+            'is_active': True,
+            '$or': [
+                {'status': 'New', 'secondary_status': 'New'},
+                {'status': 'Follow Up',   'follow_up.follow_up_date': {'$lte': end_date}},
+                {'status': 'Appointment', 'follow_up.follow_up_date': {'$lte': end_date}},
+            ],
+        }
+        for p in db['patients'].find(query, {'center': 1}):
+            center = str(p.get('center', '') or '').strip()
+            if center:
+                center_counts[center] = center_counts.get(center, 0) + 1
+        center_counts['Total'] = sum(center_counts.values())
+        result[journey] = center_counts
+    return result
+
+
+def get_created_opportunities(db, start_date, end_date):
+    """
+    Count opportunities CREATED per center per journey, where created_at falls
+    within [start_date, end_date].
+
+    Returns: {journey: {center: count, ..., 'Total': count}}
+    """
+    if not isinstance(start_date, datetime):
+        start_date = datetime.combine(start_date, datetime.min.time())
+    if not isinstance(end_date, datetime):
+        end_date = datetime.combine(end_date, datetime.max.time())
+
+    result = {}
+    for journey in ['camp', 'ip']:
+        center_counts = {}
+        query = {
+            'journey': journey,
+            'created_at': {'$gte': start_date, '$lte': end_date},
+        }
+        for p in db['patients'].find(query, {'center': 1}):
+            center = str(p.get('center', '') or '').strip()
+            if center:
+                center_counts[center] = center_counts.get(center, 0) + 1
+        center_counts['Total'] = sum(center_counts.values())
+        result[journey] = center_counts
+    return result
+
 # -------------------------
 # MODIFIED: Create IHO-wise table with combined Camps + Post-Discharge
 # -------------------------
@@ -179,8 +245,8 @@ def create_iho_table(center_df):
     iho_data = {'Metrics': METRIC_HEADERS}
     
     # Process combined Camps + Post-Discharge for each IHO
-    for center in ['Sushmita', 'Anjana', 'Anushka', 'Sharon', 'Lovely', 'Total']:
-        if center == 'Sushmita':
+    for center in ['Yamuna', 'Anjana', 'Anushka', 'Sharon', 'Lovely', 'Total']:
+        if center == 'Yamuna':
             # Combine CMMH + CMRH from both Camps and Post-Discharge
             cmmh_camp = _get_vals('CMMH')
             cmrh_camp = _get_vals('CMRH')
@@ -238,7 +304,7 @@ def create_iho_table(center_df):
             iho_data[center] = combined
     
     # Create IHO DataFrame with combined columns
-    iho_cols = ['Metrics', 'Sushmita', 'Anjana', 'Anushka', 'Sharon', 'Lovely', 'Total']
+    iho_cols = ['Metrics', 'Yamuna', 'Anjana', 'Anushka', 'Sharon', 'Lovely', 'Total']
 
     iho_df = pd.DataFrame(iho_data, columns=iho_cols)
     return iho_df
@@ -247,9 +313,12 @@ def create_iho_table(center_df):
 # MODIFIED: Excel styling for IHO table
 # -------------------------
 def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row, table_num=1,
-                          start_date=None, end_date=None):
+                          start_date=None, end_date=None,
+                          camp_pending=None, pdcm_pending=None):
     """
-    Write data and style a table in one go
+    Write data and style a table in one go.
+    camp_pending / pdcm_pending: dict {center_name: count} for the
+    'Total Pending Opportunities' row (table_num == 1 only).
     """
     start_col = 3  # Column C
     n_cols = df_out.shape[1]
@@ -392,7 +461,40 @@ def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row
             cell.fill = total_fill
         else:
             cell.fill = subheader_fill
-    
+
+    # 3b. WRITE TOTAL PENDING OPPORTUNITIES ROW (table_num == 1 only)
+    if table_num == 1 and (camp_pending or pdcm_pending):
+        pend_row = data_start_row
+        label_cell = ws.cell(row=pend_row, column=start_col)
+        label_cell.value = "Total Pending Opportunities"
+        label_cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        label_cell.font = Font(bold=True)
+        label_cell.fill = metrics_fill
+        label_cell.border = border
+
+        # Camp center columns then PDCM center columns
+        for col_idx in range(1, n_camp_cols + 1):
+            lookup = df_out.columns[col_idx].strip()
+            cell = ws.cell(row=pend_row, column=start_col + col_idx)
+            cell.value = (camp_pending or {}).get(lookup, 0)
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+            cell.font = Font(bold=True)
+            if lookup == 'Total':
+                cell.fill = total_fill
+        for col_idx in range(n_camp_cols + 1, n_camp_cols + n_pdcm_cols + 1):
+            lookup = df_out.columns[col_idx].strip()
+            cell = ws.cell(row=pend_row, column=start_col + col_idx)
+            cell.value = (pdcm_pending or {}).get(lookup, 0)
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+            cell.font = Font(bold=True)
+            if lookup == 'Total':
+                cell.fill = total_fill
+
+        ws.row_dimensions[pend_row].height = 20
+        data_start_row += 1  # push metric rows down by one
+
     # 4. WRITE DATA ROWS
     for row_idx, row_data in enumerate(df_out.values):
         excel_row = data_start_row + row_idx
@@ -417,6 +519,217 @@ def write_and_style_table(ws, df_out, today, n_camp_cols, n_pdcm_cols, start_row
     ws.column_dimensions[chr(ord('A') + start_col - 1)].width = 35  # Metrics column
     for i in range(1, n_cols):
         ws.column_dimensions[chr(ord('A') + start_col + i - 1)].width = 12
+
+
+# -------------------------
+# NEW: Per-center sheet (one table per center: Metrics | Camp | PDCM | Total)
+# -------------------------
+_NUMERIC_ROWS = {0, 1, 3, 5, 6, 7}
+_PCT_ROWS = {2, 4, 8}
+
+
+def _center_col_vals(center_df, col_name):
+    """Return the metric list for a center column, or zeros if the column is absent."""
+    if col_name in center_df.columns:
+        return list(center_df[col_name].tolist())
+    vals = []
+    for idx in range(len(METRIC_HEADERS)):
+        vals.append(0 if idx in _NUMERIC_ROWS else "0%")
+    return vals
+
+
+def _combine_camp_pdcm(camp_vals, pdcm_vals):
+    """Add numeric rows of two metric lists and recompute percentage rows."""
+    combined = [0] * len(METRIC_HEADERS)
+    for i in _NUMERIC_ROWS:
+        combined[i] = camp_vals[i] + pdcm_vals[i]
+    for i in _PCT_ROWS:
+        if i == 2:      # Calls Connected % (Connected / Attempted)
+            combined[i] = safe_pct(combined[1], combined[0])
+        elif i == 4:    # Appointments % (Appointments / Connected)
+            combined[i] = safe_pct(combined[3], combined[1])
+        elif i == 8:    # Care Impact Rate ((Appointments + Visits) / Connected)
+            combined[i] = safe_pct(combined[3] + combined[5], combined[1])
+    return combined
+
+
+def create_single_center_table(center_df, center, created=None, pending=None):
+    """
+    One-center table with three value columns: Camp | PDCM | Total.
+    `center` is the raw camp center name (e.g. 'CBMH', 'Gwalior'); camp cols are
+    plain, PD cols are '\\n'-prefixed in center_df.
+
+    created / pending: {'Camp': n, 'PDCM': n, 'Total': n} for this center.
+    These become the top two rows. MTD Appointments/Visits rows are dropped.
+    """
+    camp_vals = _center_col_vals(center_df, center)
+    pdcm_vals = _center_col_vals(center_df, f'\n{center}')
+    total_vals = _combine_camp_pdcm(camp_vals, pdcm_vals)
+
+    created = created or {}
+    pending = pending or {}
+
+    metrics = list(METRIC_HEADERS)
+    camp_col = list(camp_vals)
+    pdcm_col = list(pdcm_vals)
+    total_col = list(total_vals)
+
+    # Drop MTD Appointments (6) and MTD Visits (7)
+    for i in sorted((6, 7), reverse=True):
+        del metrics[i]; del camp_col[i]; del pdcm_col[i]; del total_col[i]
+
+    # Prepend Created / Pending rows
+    metrics = ['Opportunities Created', 'Total Pending Opportunities'] + metrics
+    camp_col = [created.get('Camp', 0), pending.get('Camp', 0)] + camp_col
+    pdcm_col = [created.get('PDCM', 0), pending.get('PDCM', 0)] + pdcm_col
+    total_col = [created.get('Total', 0), pending.get('Total', 0)] + total_col
+
+    return pd.DataFrame(
+        {'Metrics': metrics, 'Camp': camp_col, 'PDCM': pdcm_col, 'Total': total_col},
+        columns=['Metrics', 'Camp', 'PDCM', 'Total'],
+    )
+
+
+def write_and_style_center_table(ws, df_out, center_display, today, start_row,
+                                 start_date=None, end_date=None):
+    """Render a single-center table (Metrics | Camp | PDCM | Total). Returns next free row."""
+    start_col = 3  # Column C
+    n_cols = df_out.shape[1]  # 4
+
+    if start_date is not None and end_date is not None and start_date != end_date:
+        date_label = f"{start_date.strftime('%d-%b-%Y')} to {end_date.strftime('%d-%b-%Y')}"
+    else:
+        date_label = today.strftime('%d-%b-%Y')
+    header_title = f"{center_display} - {date_label}"
+
+    title_row = start_row
+    group_header_row = start_row + 1
+    subheader_row = start_row + 2
+    data_start_row = start_row + 3
+
+    title_fill = PatternFill(start_color="244062", end_color="244062", fill_type="solid")
+    group_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    metrics_fill = PatternFill(start_color="C5D9F1", end_color="C5D9F1", fill_type="solid")
+    subheader_fill = PatternFill(start_color="C5D9F1", end_color="C5D9F1", fill_type="solid")
+    total_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+
+    border = Border(
+        left=Side(style='thin', color='000000'),
+        right=Side(style='thin', color='000000'),
+        top=Side(style='thin', color='000000'),
+        bottom=Side(style='thin', color='000000'),
+    )
+
+    # 1. TITLE ROW
+    ws.merge_cells(start_row=title_row, start_column=start_col,
+                   end_row=title_row, end_column=start_col + n_cols - 1)
+    tcell = ws.cell(row=title_row, column=start_col)
+    tcell.value = header_title
+    tcell.alignment = Alignment(horizontal="center", vertical="center")
+    tcell.font = Font(bold=True, color="FFFFFF", size=12)
+    tcell.fill = title_fill
+    tcell.border = border
+    ws.row_dimensions[title_row].height = 24
+    for c in range(start_col, start_col + n_cols):
+        cell = ws.cell(row=title_row, column=c)
+        cell.fill = title_fill
+        cell.border = border
+
+    # 2. GROUP HEADER ROW — Metrics (merged down) | <center> spanning value cols
+    ws.merge_cells(start_row=group_header_row, start_column=start_col,
+                   end_row=subheader_row, end_column=start_col)
+    mcell = ws.cell(row=group_header_row, column=start_col)
+    mcell.value = "Metrics"
+    mcell.alignment = Alignment(horizontal="center", vertical="center")
+    mcell.font = Font(bold=True, color="FFFFFF")
+    mcell.fill = group_fill
+    mcell.border = border
+
+    grp_start = start_col + 1
+    grp_end = start_col + n_cols - 1
+    ws.merge_cells(start_row=group_header_row, start_column=grp_start,
+                   end_row=group_header_row, end_column=grp_end)
+    gcell = ws.cell(row=group_header_row, column=grp_start)
+    gcell.value = center_display
+    gcell.alignment = Alignment(horizontal="center", vertical="center")
+    gcell.font = Font(bold=True, color="FFFFFF")
+    gcell.fill = group_fill
+    gcell.border = border
+    for c in range(grp_start, grp_end + 1):
+        cell = ws.cell(row=group_header_row, column=c)
+        cell.fill = group_fill
+        cell.border = border
+
+    # 3. SUBHEADER ROW — Camp | PDCM | Total
+    for col_idx, col_name in enumerate(df_out.columns):
+        if col_idx == 0:
+            continue
+        cell = ws.cell(row=subheader_row, column=start_col + col_idx)
+        cell.value = col_name
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.font = Font(bold=True)
+        cell.border = border
+        cell.fill = total_fill if col_name == 'Total' else subheader_fill
+
+    # 4. DATA ROWS
+    for row_idx, row_data in enumerate(df_out.values):
+        excel_row = data_start_row + row_idx
+        for col_idx, value in enumerate(row_data):
+            cell = ws.cell(row=excel_row, column=start_col + col_idx)
+            cell.value = value
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border
+            if col_idx == 0:
+                cell.fill = metrics_fill
+            elif col_idx == n_cols - 1:  # Total column
+                cell.fill = total_fill
+                cell.font = Font(bold=True)
+
+    ws.column_dimensions[chr(ord('A') + start_col - 1)].width = 35
+    for i in range(1, n_cols):
+        ws.column_dimensions[chr(ord('A') + start_col + i - 1)].width = 12
+
+    return data_start_row + len(df_out)
+
+
+def write_center_sheet(wb, center_df, camp_cols, pdcm_cols_raw, today,
+                       start_date=None, end_date=None,
+                       created=None, pending=None):
+    """
+    Create a 'Center-wise' sheet: one table per center (Camp | PDCM | Total),
+    each with 'Opportunities Created' + 'Total Pending Opportunities' rows on top.
+    """
+    ws = wb.create_sheet("Center-wise")
+
+    created = created or {}
+    pending = pending or {}
+
+    def _counts(src, center):
+        camp = (src.get('camp') or {}).get(center, 0)
+        pdcm = (src.get('ip') or {}).get(center, 0)
+        return {'Camp': camp, 'PDCM': pdcm, 'Total': camp + pdcm}
+
+    # Ordered unique real centers (skip 'Total')
+    centers = []
+    for c in list(camp_cols) + list(pdcm_cols_raw):
+        if c and c != 'Total' and c not in centers:
+            centers.append(c)
+
+    spacing = 3
+    row = 3
+    for center in centers:
+        display = 'CPMH' if center == 'Gwalior' else center
+        table = create_single_center_table(
+            center_df, center,
+            created=_counts(created, center),
+            pending=_counts(pending, center),
+        )
+        row = write_and_style_center_table(ws, table, display, today,
+                                           start_row=row,
+                                           start_date=start_date, end_date=end_date)
+        row += spacing
+    return ws
+
 
 # -------------------------
 # Main report
@@ -453,6 +766,11 @@ def create_report_clearmedi(uri, today=None, config_path=None, config_dict=None,
     client = pymongo.MongoClient(uri, tlsAllowInvalidCertificates=True)
     db = client['clear_medi_prod']
     col = db['call_history']
+
+    # Total pending opportunities as of the end date (New/New + Follow Up/Appointment due)
+    pending_opportunities = get_pending_opportunities(db, end_date=end_dt)
+    # Opportunities created within the reporting window (created_at based)
+    created_opportunities = get_created_opportunities(db, start_date=start_dt, end_date=end_dt)
 
     # Mongo fetch window: covers the MTD anchor month AND the user's range
     fetch_min_anchor = datetime.combine(today.replace(day=1), datetime.min.time())
@@ -567,10 +885,13 @@ def create_report_clearmedi(uri, today=None, config_path=None, config_dict=None,
     n_pdcm_cols = len(pdcm_cols)
     write_and_style_table(ws_report, center_df, today, n_camp_cols, n_pdcm_cols,
                          start_row=3, table_num=1,
-                         start_date=start_d, end_date=end_d)
+                         start_date=start_d, end_date=end_d,
+                         camp_pending=pending_opportunities.get('camp', {}),
+                         pdcm_pending=pending_opportunities.get('ip', {}))
 
     # Calculate position for Table 2
-    table1_rows = 3 + len(METRIC_HEADERS)  # title + group + subheader + data
+    # title + group + subheader + pending_row(1) + data
+    table1_rows = 3 + 1 + len(METRIC_HEADERS)
     spacing = 4
     table2_start_row = 3 + table1_rows + spacing
 
@@ -580,7 +901,12 @@ def create_report_clearmedi(uri, today=None, config_path=None, config_dict=None,
     write_and_style_table(ws_report, iho_df, today, iho_n_cols, 0,
                          start_row=table2_start_row, table_num=2,
                          start_date=start_d, end_date=end_d)
-    
+
+    # Sheet: Center-wise — one table per center (Metrics | Camp | PDCM | Total)
+    write_center_sheet(wb, center_df, camp_cols, pdcm_cols_raw, today,
+                       start_date=start_d, end_date=end_d,
+                       created=created_opportunities, pending=pending_opportunities)
+
     # Sheet 2: Raw data
     ws_data = wb.create_sheet("Data")
     for r_idx, row in enumerate(dataframe_to_rows(df, index=False, header=True), 1):

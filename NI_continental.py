@@ -196,7 +196,7 @@ def load_pa_mapping():
             seen.add(kd)
             uniq.append(d)
         email_doctor[em] = ', '.join(uniq)
-        email_dept[em]   = EMAIL_DEPT_MAP.get(em, '') or db_dept_map.get(em, '')
+        email_dept[em]   = db_dept_map.get(em, '') or EMAIL_DEPT_MAP.get(em, '')
 
     return email_doctor, email_dept
 
@@ -204,11 +204,11 @@ def load_pa_mapping():
 def fetch_fc_users():
     """Fetch all users whose last name contains 'FC'."""
     sql = """
-        SELECT id, 
-               TRIM(CONCAT(COALESCE(first_name,''),' ',COALESCE(last_name,''))) AS name, 
+        SELECT id,
+               TRIM(CONCAT(COALESCE(first_name,''),' ',COALESCE(last_name,''))) AS name,
                LOWER(COALESCE(email, '')) AS email
-        FROM public.users 
-        WHERE last_name ILIKE '%FC%' 
+        FROM public.users
+        WHERE last_name ILIKE '%FC%'
           AND is_active = TRUE
         ORDER BY first_name, last_name;
     """
@@ -220,6 +220,162 @@ def fetch_fc_users():
     except Exception as e:
         print(f"  [warn] FC users DB fetch failed: {e}")
         return []
+
+
+def fetch_fc_bucket_data(report_date, fc_users=None):
+    """Fetch New + Today's bucket counts for FC users.
+
+    Tries floor_counsellor_mappings first (floor/dept-based). If that yields
+    no rows (table empty or no active mappings), falls back to a direct
+    agent-based query using the known FC user IDs.
+
+    Returns list of (floor, fc_name, new_count, todays_count).
+    """
+    mapping_sql = """
+        WITH fc_floors AS (
+            SELECT
+                fcm.floor,
+                fcm.department,
+                fcm.counsellor_user_id,
+                TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS fc_name
+            FROM public.floor_counsellor_mappings fcm
+            JOIN public.users u ON u.id = fcm.counsellor_user_id
+            WHERE fcm.is_active = TRUE
+              AND u.is_active = TRUE
+        ),
+        new_bucket AS (
+            SELECT
+                ff.floor,
+                ff.fc_name,
+                COUNT(DISTINCT p.uhid) AS new_count
+            FROM public.patient_visits pv
+            JOIN public.patients p ON pv.patient_id = p.id
+            JOIN fc_floors ff ON pv.department = ff.department
+            WHERE p.workflow_status = 'new'
+              AND pv.visit_date::date <= %(report_date)s
+            GROUP BY ff.floor, ff.fc_name
+        ),
+        todays_bucket AS (
+            SELECT
+                ff.floor,
+                ff.fc_name,
+                COUNT(DISTINCT p.uhid) AS todays_count
+            FROM public.patient_visits pv
+            JOIN public.patients p ON pv.patient_id = p.id
+            JOIN fc_floors ff ON pv.department = ff.department
+            WHERE p.follow_up_date = %(report_date)s
+              AND p.workflow_status NOT IN ('visited', 'not_interested', 'booking')
+            GROUP BY ff.floor, ff.fc_name
+        )
+        SELECT
+            COALESCE(n.floor, t.floor)         AS floor,
+            COALESCE(n.fc_name, t.fc_name)     AS fc_name,
+            COALESCE(n.new_count, 0)            AS new_count,
+            COALESCE(t.todays_count, 0)         AS todays_count
+        FROM new_bucket n
+        FULL OUTER JOIN todays_bucket t
+            ON n.floor = t.floor AND n.fc_name = t.fc_name
+        ORDER BY floor, fc_name;
+    """
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(mapping_sql, {'report_date': report_date})
+                rows = cur.fetchall()
+                if rows:
+                    return rows
+
+                # floor_counsellor_mappings has no active rows — fall back to
+                # agent-based counts using the known FC user IDs.
+                if not fc_users:
+                    return []
+                fc_ids = [u[0] for u in fc_users]
+                fc_name_map = {u[0]: u[1] for u in fc_users}
+                agent_sql = """
+                    SELECT
+                        p.agent_id,
+                        SUM(CASE WHEN p.workflow_status = 'new' THEN 1 ELSE 0 END)            AS new_count,
+                        SUM(CASE WHEN p.follow_up_date = %(report_date)s
+                                      AND p.workflow_status NOT IN ('visited','not_interested','booking')
+                                 THEN 1 ELSE 0 END)                                           AS todays_count
+                    FROM public.patients p
+                    WHERE p.agent_id = ANY(%(fc_ids)s)
+                      AND p.is_active = TRUE
+                    GROUP BY p.agent_id
+                    ORDER BY p.agent_id;
+                """
+                cur.execute(agent_sql, {'report_date': report_date, 'fc_ids': fc_ids})
+                agent_rows = cur.fetchall()
+                print("  [info] floor_counsellor_mappings empty — using agent-based FC bucket fallback.")
+                return [
+                    (None, fc_name_map.get(aid, str(aid)), new_cnt, today_cnt)
+                    for aid, new_cnt, today_cnt in agent_rows
+                ]
+    except Exception as e:
+        print(f"  [warn] FC bucket data fetch failed: {e}")
+        return []
+
+
+def build_fc_bucket_sheet(wb, bucket_rows, report_date):
+    """Sheet: FC New + Today's Bucket — per floor/FC counts."""
+    ws = wb.create_sheet("FC Bucket Summary")
+
+    headers = ['Floor', 'FC Name', "New Bucket\n(workflow_status='new')", "Today's Bucket\n(follow_up_date=today)", 'Total Pending']
+    n_cols = len(headers)
+    last_col = get_column_letter(n_cols)
+
+    ws.merge_cells(f'A1:{last_col}1')
+    ws['A1'] = f"FC New + Today's Bucket Summary  ({report_date.strftime('%d %b %Y')})"
+    style(ws['A1'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center', size=13)
+    ws.row_dimensions[1].height = 32
+
+    for ci, h in enumerate(headers, 1):
+        style(ws.cell(row=2, column=ci, value=h),
+              bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
+    ws.row_dimensions[2].height = 42
+
+    widths = [20, 28, 22, 22, 16]
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    if not bucket_rows:
+        ws.merge_cells(f'A3:{last_col}3')
+        style(ws.cell(row=3, column=1, value="No FC bucket data found."),
+              bg=COLORS['peach'], bold=True, ah='center')
+        return
+
+    row = 3
+    row_toggle = False
+    t_new = t_today = 0
+    for floor, fc_name, new_cnt, today_cnt in bucket_rows:
+        bg = COLORS['row_alt'] if row_toggle else COLORS['white']
+        row_toggle = not row_toggle
+        total = new_cnt + today_cnt
+        style(ws.cell(row=row, column=1, value=floor or ''), bg=bg, ah='center')
+        style(ws.cell(row=row, column=2, value=fc_name or ''), bg=bg, ah='center', bold=True)
+        style(ws.cell(row=row, column=3, value=new_cnt),
+              bg=COLORS['light_blue'], ah='center', bold=True)
+        style(ws.cell(row=row, column=4, value=today_cnt),
+              bg=COLORS['orange'], ah='center', bold=True)
+        style(ws.cell(row=row, column=5, value=total),
+              bg=COLORS['light_green'] if total > 0 else COLORS['gray'], ah='center', bold=True)
+        t_new += new_cnt
+        t_today += today_cnt
+        row += 1
+
+    # Grand total
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+    style(ws.cell(row=row, column=1, value='TOTAL'),
+          bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
+    style(ws.cell(row=row, column=3, value=t_new),
+          bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
+    style(ws.cell(row=row, column=4, value=t_today),
+          bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
+    style(ws.cell(row=row, column=5, value=t_new + t_today),
+          bg=COLORS['dark_green'], fc=COLORS['white'], bold=True, ah='center', size=12)
+    ws.row_dimensions[row].height = 24
+
+    ws.freeze_panes = 'A3'
 
 
 
@@ -1183,10 +1339,11 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     style(ws['A1'], bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center', size=13)
     ws.row_dimensions[1].height = 32
 
-    # Header row
-    for ci, h in enumerate(['Doctor Name', 'PA Name'], 1):
-        style(ws.cell(row=2, column=ci, value=h),
-              bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
+    # Header row — main sheet shows a flat counsellor list (no Doctor / dept
+    # bands), so cols 1-2 merge into a single "PA Name" label.
+    ws.merge_cells('A2:B2')
+    style(ws.cell(row=2, column=1, value='PA Name'),
+          bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
     for mi, (header, *_rest) in enumerate(METRIC_COLS):
         style(ws.cell(row=2, column=3 + mi, value=header),
               bg=COLORS['dark_blue'], fc=COLORS['white'], bold=True, ah='center')
@@ -1275,6 +1432,17 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
             mapped = pending_df['agent_email'].str.strip().str.lower().map(pa_dept_norm)
             pending_df.loc[mapped.notna(), 'department'] = mapped[mapped.notna()]
 
+    # Per-counsellor pending sourced from the Pending Opportunities sheet
+    # (new cases + follow-up pending, keyed by email). This is what the main
+    # "Patient Engagement Performance" sheet shows in its Total Pending column,
+    # so the counts match that report exactly. Counsellors absent there → 0.
+    opp_pending_by_email = {}
+    if pa_pending_combined:
+        for _name, _email, _dept, _new, _fu in pa_pending_combined:
+            em = (_email or '').strip().lower()
+            if em:
+                opp_pending_by_email[em] = opp_pending_by_email.get(em, 0) + _new + _fu
+
     # Pending lookup tables ----------------------------------------------------
     # Build per-(dept, agent), per-dept, per-agent, and grand-total pending counts.
     pending_by_dept_agent = {}
@@ -1329,9 +1497,9 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
             style(ws.cell(row=row, column=1, value=f"DEPARTMENT: {dept_val}"),
                   bg=COLORS['dept_band'], fc=COLORS['white'], bold=True, ah='center', size=12)
         else:
+            # Flat counsellor row — PA name spans cols 1-2 (no Doctor column).
+            ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
             style(ws.cell(row=row, column=1, value=dept_val or ''),
-                  bg=COLORS['light_blue_2'], bold=True, ah='center')
-            style(ws.cell(row=row, column=2, value=agent_val),
                   bg=COLORS['light_blue_2'], bold=True, ah='center')
 
         # Metric cells with per-column color (override to total color if total_row)
@@ -1352,6 +1520,7 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
     dept_agent_metrics = {}     # {(dept, agent_name): metrics}
     dept_agent_pending = {}     # {(dept, agent_name): pending_count}
     dept_agent_doctor  = {}     # {(dept, agent_name): mapped doctor name}
+    dept_agent_email   = {}     # {(dept, agent_name): lowercase email}
     seen_agent_ids = set()
     pa_doctor_map = pa_doctor_map or {}
 
@@ -1376,96 +1545,90 @@ def build_ip_admission_analytics_sheet(wb, df, start_date, end_date, pending_df=
             metrics = _compute_metrics(sub)
             agent_ids_in_group = sub['agent_id'].unique().tolist()
             seen_agent_ids.update(agent_ids_in_group)
-            # Pending for this dept-agent combo: sum across this agent's IDs
-            pending = sum(
-                pending_by_dept_agent.get((dept, aid), 0)
-                for aid in agent_ids_in_group
-            )
+            # Counsellor email (for the Pending Opportunities lookup).
+            email = ''
+            if 'agent_email' in sub.columns:
+                ems = sub['agent_email'].dropna().astype(str).str.strip().str.lower()
+                ems = ems[ems != '']
+                if not ems.empty:
+                    email = ems.iloc[0]
+            # Pending = this counsellor's Total Pending from the Pending
+            # Opportunities sheet (new + follow-up); 0 if not present there.
+            pending = opp_pending_by_email.get(email, 0)
             metrics['pending'] = pending
             key = (dept, agent_name or 'Unknown')
             dept_agent_metrics[key] = metrics
             dept_agent_pending[key] = pending
             dept_agent_doctor[key]  = _doctor_for(sub)
+            dept_agent_email[key]   = email
 
-    # Add pending-only agents (have pending but no calls in date range)
+    # Add pending-only agents (have pending but no calls in date range).
+    # Their Total Pending comes from the Pending Opportunities sheet (by email);
+    # skip those with no opportunity pending so the column stays consistent.
     for agent_id, pending_cnt in pending_by_agent.items():
-        if agent_id in seen_agent_ids or pending_cnt == 0:
+        if agent_id in seen_agent_ids:
+            continue
+        email = pending_agent_email.get(agent_id, '') if pending_agent_email else ''
+        opp_pending = opp_pending_by_email.get(email, 0)
+        if opp_pending == 0:
             continue
         dept = pending_agent_dept.get(agent_id, 'Unknown')
         agent_name = pending_agent_meta.get(agent_id, str(agent_id))
         empty_m = _compute_metrics(df.iloc[0:0])  # empty
-        empty_m['pending'] = pending_cnt
+        empty_m['pending'] = opp_pending
         key = (dept, agent_name)
         dept_agent_metrics[key] = empty_m
         # Doctor for pending-only agents: PA mapping first, then most-common
         # doctor_name from this agent's pending tasks (raw-data fallback).
-        email = pending_agent_email.get(agent_id, '') if pending_agent_email else ''
         mapped = pa_doctor_map.get(email, '') if pa_doctor_map else ''
         dept_agent_doctor[key] = mapped or pending_agent_doctor.get(agent_id, '')
-
-    # Per-dept totals — recompute with pending included
-    dept_metrics = {}
-    for dept in {d for (d, _a) in dept_agent_metrics}:
-        if df.empty:
-            base = _compute_metrics(df.iloc[0:0])
-        else:
-            dept_df = df[df['department'] == dept]
-            base = _compute_metrics(dept_df)
-        base['pending'] = pending_by_dept.get(dept, 0)
-        dept_metrics[dept] = base
-
-    # Sort departments by outreach DESC (then by pending DESC as tiebreaker for pending-only depts)
-    sorted_depts = sorted(
-        dept_metrics.items(),
-        key=lambda x: (x[1]['outreach'], x[1]['pending']),
-        reverse=True,
-    )
+        dept_agent_email[key]  = email
 
     # Split agents: active (outreach > 0) vs zero-outreach
     active_metrics   = {k: v for k, v in dept_agent_metrics.items() if v['outreach'] > 0}
     inactive_metrics = {k: v for k, v in dept_agent_metrics.items() if v['outreach'] == 0}
 
-    # Recalculate dept totals for active agents only
-    active_depts = {d for (d, _) in active_metrics}
-    active_sorted_depts = sorted(
-        [(dept, dm) for dept, dm in sorted_depts if dept in active_depts],
-        key=lambda x: (x[1]['outreach'], x[1]['pending']),
-        reverse=True,
-    )
+    # ── Flat counsellor list (no department bands) ─────────────────────────────
+    # The main sheet shows one row per counsellor. A counsellor that spans
+    # multiple departments is collapsed into a single row: engagement metrics
+    # are recomputed across all their calls, and Total Pending is their single
+    # Pending Opportunities figure (already per-email, so not summed per dept).
+    flat_agents = {}   # agent_name -> {'email': str, 'pending': int}
+    for (dept, agent_name), m in active_metrics.items():
+        email = dept_agent_email.get((dept, agent_name), '')
+        entry = flat_agents.setdefault(agent_name, {'email': email, 'pending': 0})
+        if email and not entry['email']:
+            entry['email'] = email
+        # Same email → same Pending Opportunities figure; take it once (max
+        # guards against a 0 from a secondary dept-key for the same person).
+        entry['pending'] = max(entry['pending'], m['pending'])
+
+    flat_rows = []  # (agent_name, metrics)
+    for agent_name, info in flat_agents.items():
+        if not df.empty:
+            sub = df[df['agent_name'] == agent_name]
+            m = _compute_metrics(sub)
+        else:
+            m = _compute_metrics(df.iloc[0:0])
+        m['pending'] = info['pending']
+        flat_rows.append((agent_name, m))
+
+    flat_rows.sort(key=lambda x: (x[1]['outreach'], x[1]['pending']), reverse=True)
 
     row = 3
-    for dept, dm in active_sorted_depts:
-        # Recalculate dept band metrics from active agents only
-        active_dept_agents = [(a, m) for (d, a), m in active_metrics.items() if d == dept]
-        if not active_dept_agents:
-            continue
-        if not df.empty:
-            dept_df = df[df['department'] == dept]
-            active_agent_names = {a for (a, _) in active_dept_agents}
-            dept_df = dept_df[dept_df['agent_name'].isin(active_agent_names)]
-            active_dm = _compute_metrics(dept_df)
-        else:
-            active_dm = _compute_metrics(df.iloc[0:0])
-        active_dm['pending'] = sum(m['pending'] for (_, m) in active_dept_agents)
-
-        write_data_row(row, dept, '', active_dm, dept_band=True)
-        ws.row_dimensions[row].height = 22
+    for agent_name, m in flat_rows:
+        write_data_row(row, agent_name, '', m)
         row += 1
 
-        active_dept_agents.sort(key=lambda x: (x[1]['outreach'], x[1]['pending']), reverse=True)
-        for agent, m in active_dept_agents:
-            doctor = dept_agent_doctor.get((dept, agent), '') or ''
-            write_data_row(row, doctor, agent, m)
-            row += 1
-
-    # Grand TOTAL (active only)
-    if not df.empty and active_metrics:
-        active_agent_names_all = {a for (_, a) in active_metrics}
+    # Grand TOTAL (active only) — sum pending over the flat counsellor rows so a
+    # multi-department counsellor's Pending Opportunities figure counts once.
+    if not df.empty and flat_rows:
+        active_agent_names_all = {a for (a, _) in flat_rows}
         active_df = df[df['agent_name'].isin(active_agent_names_all)]
         grand = _compute_metrics(active_df)
     else:
         grand = _compute_metrics(df.iloc[0:0])
-    grand['pending'] = sum(m['pending'] for m in active_metrics.values())
+    grand['pending'] = sum(m['pending'] for (_a, m) in flat_rows)
     write_data_row(row, 'TOTAL', '', grand, total_row=True)
     ws.row_dimensions[row].height = 24
 
@@ -1926,9 +2089,8 @@ def build_pa_pending_opportunities_sheet(wb, combined_rows, unassigned_rows, pa_
     for em, (new, fu, name, fallback_dept) in by_email.items():
         if em in PENDING_EXCLUDE_EMAILS:
             continue
-        dept = EMAIL_DEPT_MAP.get(em, '') or pa_dept_map.get(em, '')
-        if not dept.strip():
-            continue
+        # Priority: DB doctor_coordinator_mappings dept → EMAIL_DEPT_MAP → workflow fallback
+        dept = pa_dept_map.get(em, '') or EMAIL_DEPT_MAP.get(em, '') or fallback_dept or 'Unknown'
         resolved.append((name, em, dept, new, fu))
 
     dept_totals = defaultdict(int)
@@ -2554,6 +2716,10 @@ def generate_report(start_date, end_date):
     fc_users = fetch_fc_users()
     print(f"  FC Users: {len(fc_users)}")
 
+    print(f"Fetching FC bucket data (New + Today's) for {end_date.strftime('%d-%m-%Y')}...")
+    fc_bucket_rows = fetch_fc_bucket_data(end_date, fc_users=fc_users)
+    print(f"  FC bucket rows: {len(fc_bucket_rows)}")
+
     wb = Workbook()
     build_report_sheet(wb, ni_df, start_date, end_date)
     build_ip_admission_analytics_sheet(wb, ipd_df, start_date, end_date,
@@ -2564,6 +2730,7 @@ def generate_report(start_date, end_date):
     build_ipd_advisory_sheet(wb, adv_dept_rows, adv_total, adv_start, adv_end)
     build_engagement_raw_sheet(wb, raw_df, start_date, end_date)
     build_excluded_patients_sheet(wb, excluded_df, start_date, end_date)
+    build_fc_bucket_sheet(wb, fc_bucket_rows, end_date)
 
     os.makedirs("reports", exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2584,6 +2751,7 @@ def generate_report(start_date, end_date):
         ("Floor Managers",             "Floor_Managers"),
         ("Financial Counsellors",      "Financial_Counsellors"),
         ("IPD Advisory",               "IPD_Advisory"),
+        ("FC Bucket Summary",          "FC_Bucket_Summary"),
     ]
     for sheet_name, tag in generic_sheets:
         if sheet_name not in wb.sheetnames:
